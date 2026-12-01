@@ -78,6 +78,8 @@ workflow PreAlignmentCollapse {
         File shard_plan = Plan_Shards.summary
         File? tie_tables = calibration.tie_tables
         File? error_profile = calibration.profile
+        # SAM @CO lines (priming=, output_orient=) for the aligned records BAM: minimap2 headerLines input
+        File? records_header = Collapse_Shard.header_lines[0]
     }
 }
 
@@ -148,7 +150,8 @@ task Collapse_Shard {
           : > ~{out_name}.fastq.gz
         else
           collapse -p ~{priming} -t ~{threads} --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
-            ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else ""} -o ~{out_name}.fastq.gz 2> ~{out_name}.log
+            ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else ""} --header-out ~{out_name}.header.sam \
+            -o ~{out_name}.fastq.gz 2> ~{out_name}.log
         fi
         tail -n 3 ~{out_name}.log
     >>>
@@ -158,6 +161,7 @@ task Collapse_Shard {
         File log = "~{out_name}.log"
         File? tie_tables = "~{out_name}.tie_tables.txt"
         File? profile = "~{out_name}.profile.tsv"
+        File? header_lines = "~{out_name}.header.sam"
     }
 
     # cpu/memory omitted: GCP Batch mishandles predefinedMachineType together with explicit cpu/memory
