@@ -6,6 +6,7 @@ task Minimap2MultiFastqTask {
         Array[File] inputFastqs
         File referenceGenome
         File ?juncBED
+        File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
         String ?customArguments
@@ -93,7 +94,10 @@ task Minimap2MultiFastqTask {
         else
             preset_arg=""
         fi
+        # header lines inserted after minimap2's header (before sort); plain pass-through without headerLines
+        add_header() { if [ -n "$1" ]; then awk 'NR==FNR{c=c $0 "\n";next} h||/^@/{print;next} {printf "%s",c;h=1;print} END{if(!h)printf "%s",c}' "$1" -; else cat; fi; }
         minimap2 ~{extra_arg2} ~{extra_arg3} -a ${preset_arg} ~{custom_args} ~{if defined(juncBED) then "--junc-bed " + juncBED else ""} ~{extra_arg} -t ~{effective_cpu} ~{referenceGenome} '~{sep="' '" inputFastqs}' \
+            | add_header "~{default="" headerLines}" \
             | samtools sort --no-PG --write-index -@ ~{sortThreads} -m ~{sortMemory} -O BAM \
                 -o ~{sorted_bam_name}##idx##~{sorted_bam_index_name} -
 
@@ -129,6 +133,7 @@ workflow Minimap2_LR_fastq_list {
         Array[File] inputFastqs
         File referenceGenome
         File ?juncBED
+        File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
         String ?customArguments
@@ -150,6 +155,7 @@ workflow Minimap2_LR_fastq_list {
             inputFastqs = inputFastqs,
             referenceGenome = referenceGenome,
             juncBED = juncBED,
+            headerLines = headerLines,
             sampleName = sampleName,
             readType = readType,
             customArguments = customArguments,

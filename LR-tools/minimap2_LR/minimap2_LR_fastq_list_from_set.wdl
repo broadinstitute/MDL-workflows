@@ -13,6 +13,9 @@ workflow Minimap2_LR_fastq_list_from_set {
         Array[Array[File]] fastq_pairs
         File referenceGenome
         File ?juncBED
+        # SAM header lines per sample (same order as sample_names; e.g. PreAlignmentCollapse records_header); [] = none
+        Array[File] header_lines = []
+        File? no_header # leave unset
         String readType
         String ?customArguments
         Boolean keepComments = true
@@ -34,6 +37,7 @@ workflow Minimap2_LR_fastq_list_from_set {
                 inputFastqs = fastq_pairs[i],
                 referenceGenome = referenceGenome,
                 juncBED = juncBED,
+                headerLines = if length(header_lines) > i then header_lines[i] else no_header,
                 sampleName = sample_names[i],
                 readType = readType,
                 customArguments = customArguments,
