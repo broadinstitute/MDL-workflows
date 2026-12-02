@@ -82,7 +82,8 @@ task Minimap2Task {
 
     command <<<
         set -euo pipefail
-        ~{if defined(vcoordTable) then "export MM_VCOORD=" + vcoordTable else ""}
+        # vcoordTable: check that the reference has its contigs (names, lengths) before aligning
+        ~{if defined(vcoordTable) then "liftmini -c " + referenceGenome + " " + vcoordTable + "\n        export MM_VCOORD=" + vcoordTable else ""}
 
         minimap2_preset=""
 

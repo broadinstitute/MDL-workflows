@@ -6,6 +6,7 @@ task Minimap2MultiFastqTask {
         Array[File] inputFastqs
         File referenceGenome
         File ?juncBED
+        File ?vcoordTable # *_mini contig -> genome intervals of a compact-contig reference (needs an image with the vcoord patch + liftmini)
         File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
@@ -94,10 +95,19 @@ task Minimap2MultiFastqTask {
         else
             preset_arg=""
         fi
-        # header lines inserted after minimap2's header (before sort); plain pass-through without headerLines
-        add_header() { if [ -n "$1" ]; then awk 'NR==FNR{c=c $0 "\n";next} h||/^@/{print;next} {printf "%s",c;h=1;print} END{if(!h)printf "%s",c}' "$1" -; else cat; fi; }
+        # Images with liftmini (vcoord patch): liftmini lifts *_mini alignments with vcoordTable (checked against the reference
+        # first; the patched minimap2 reads it from MM_VCOORD), adds headerLines (-H), fails on *_mini contigs without a table.
+        # Images without liftmini: no vcoordTable; headerLines inserted with awk.
+        if command -v liftmini > /dev/null; then
+            ~{if defined(vcoordTable) then "liftmini -c " + referenceGenome + " " + vcoordTable + "\n        export MM_VCOORD=" + vcoordTable else ""}
+            post_align() { liftmini ~{if defined(headerLines) then "-H " + headerLines else ""} ~{vcoordTable}; }
+        elif [ -n "~{default="" vcoordTable}" ]; then
+            echo "vcoordTable needs an image with liftmini and the vcoord patch (minimap2:2.31-vcoord-liftmini)" >&2; exit 1
+        else
+            post_align() { if [ -n "~{default="" headerLines}" ]; then awk 'NR==FNR{c=c $0 "\n";next} h||/^@/{print;next} {printf "%s",c;h=1;print} END{if(!h)printf "%s",c}' "~{default="" headerLines}" -; else cat; fi; }
+        fi
         minimap2 ~{extra_arg2} ~{extra_arg3} -a ${preset_arg} ~{custom_args} ~{if defined(juncBED) then "--junc-bed " + juncBED else ""} ~{extra_arg} -t ~{effective_cpu} ~{referenceGenome} '~{sep="' '" inputFastqs}' \
-            | add_header "~{default="" headerLines}" \
+            | post_align \
             | samtools sort --no-PG --write-index -@ ~{sortThreads} -m ~{sortMemory} -O BAM \
                 -o ~{sorted_bam_name}##idx##~{sorted_bam_index_name} -
 
@@ -133,6 +143,7 @@ workflow Minimap2_LR_fastq_list {
         Array[File] inputFastqs
         File referenceGenome
         File ?juncBED
+        File ?vcoordTable # *_mini contig -> genome intervals of a compact-contig reference (needs an image with the vcoord patch + liftmini)
         File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
@@ -155,6 +166,7 @@ workflow Minimap2_LR_fastq_list {
             inputFastqs = inputFastqs,
             referenceGenome = referenceGenome,
             juncBED = juncBED,
+            vcoordTable = vcoordTable,
             headerLines = headerLines,
             sampleName = sampleName,
             readType = readType,
