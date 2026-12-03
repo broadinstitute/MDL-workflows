@@ -17,6 +17,8 @@ workflow CUDLL_scattered {
         Boolean umi_allow_indel = false
         Boolean emit_supplementary_alignments = true
         Boolean emit_consensus_sorted = false
+        # One gzip table per shard of the UMIs of each chimeric molecule (cudll_cross_locus --fusion-umi-table), for the fusion regroup workflow.
+        Boolean emit_fusion_umi_tables = false
         Boolean prune_pg_header_merge_final_bams = false
         String mitochondrial_contig_name = "chrM"
 
@@ -116,6 +118,7 @@ workflow CUDLL_scattered {
                 umi_tag = umi_tag,
                 identity = identity,
                 umi_allow_indel = umi_allow_indel,
+                emit_fusion_umi_table = emit_fusion_umi_tables,
                 cpu = cpu,
                 memory_gb = memory_gb,
                 docker_image = docker_image_cudll
@@ -155,6 +158,8 @@ workflow CUDLL_scattered {
         Array[File]  CUDLL_pass2_shards_bai    = CrossLocus.final_bai
         Array[File?] CUDLL_pass1_only_bam      = MergeShardConsensusSortedBams.merged_bam
         Array[File?] CUDLL_pass1_only_bai      = MergeShardConsensusSortedBams.merged_bai
+        # One per shard, in the order of input_bams; empty unless emit_fusion_umi_tables.
+        Array[File]  CUDLL_fusion_umi_tables   = select_all(CrossLocus.fusion_umi_table)
         Int    CUDLL_total_reads               = read_int(select_first([MergeFinalBams.read_count_txt]))
     }
 }
@@ -450,6 +455,7 @@ task CrossLocus {
         String umi_tag
         Float identity
         Boolean umi_allow_indel = false
+        Boolean emit_fusion_umi_table = false
 
         Int? cpu
         Int? memory_gb
@@ -493,6 +499,8 @@ task CrossLocus {
         else "c3d-highmem-${effective_cpu}"
 
     String umi_flag = if umi_allow_indel then "--umi-allow-indel" else "--umi-hamming-only"
+    String fusion_umi_table_path = output_prefix + ".fusion_umis.tsv.gz"
+    String fusion_umi_table_arg = if emit_fusion_umi_table then "--fusion-umi-table " + fusion_umi_table_path else ""
     Int disk_gb = ceil(size(consensus_bam, "GB") * 4) + 20
 
     command <<<
@@ -506,6 +514,7 @@ task CrossLocus {
             --umi ~{umi_tag} \
             --identity ~{identity} \
             ~{umi_flag} \
+            ~{fusion_umi_table_arg} \
             --rank-by-aligned-bases | \
             samtools sort --no-PG --write-index -@ 4 \
             -o "~{output_prefix}.consensus.homology_dedup.sorted.bam##idx##~{output_prefix}.consensus.homology_dedup.sorted.bam.bai" \
@@ -515,6 +524,7 @@ task CrossLocus {
     output {
         File final_bam = "~{output_prefix}.consensus.homology_dedup.sorted.bam"
         File final_bai = "~{output_prefix}.consensus.homology_dedup.sorted.bam.bai"
+        File? fusion_umi_table = fusion_umi_table_path
     }
 
     # GCP Batch rejects predefinedMachineType + explicit cpu/memory together; omit them.
