@@ -16,7 +16,7 @@ workflow FusionRegroup {
         Int ref_end_tol = 2
         String extra_args = ""         # other collapse options
         String? machine_type           # default per shard: c3d-standard-8 (32 GB), or c3d-highmem-8 (64 GB) when the table predicts > 24 GB
-        String docker_image            # precollapse >= 0.2.0 (collapse --regroup)
+        String docker_image            # precollapse >= 0.2.0 (collapse --regroup); >= 0.3.1 for aligned collapse records as input
     }
 
     scatter (i in range(length(input_bams))) {
