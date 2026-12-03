@@ -149,6 +149,8 @@ workflow CUDLL_scattered {
     output {
         File   CUDLL_bam                       = MergeFinalBams.merged_bam
         File   CUDLL_bai                       = MergeFinalBams.merged_bai
+        # Raw reads behind the molecules (sum of DC); CUDLL_total_reads below = molecules
+        Int    CUDLL_total_raw_reads           = read_int(select_first([MergeFinalBams.raw_read_count_txt]))
         File?  CUDLL_supplementary_bam         = MergeSupplementaryBams.merged_bam
         File?  CUDLL_supplementary_bai         = MergeSupplementaryBams.merged_bai
         Array[File]  CUDLL_pass2_shards_bam    = CrossLocus.final_bam
@@ -156,7 +158,6 @@ workflow CUDLL_scattered {
         Array[File?] CUDLL_pass1_only_bam      = MergeShardConsensusSortedBams.merged_bam
         Array[File?] CUDLL_pass1_only_bai      = MergeShardConsensusSortedBams.merged_bai
         Int    CUDLL_total_reads               = read_int(select_first([MergeFinalBams.read_count_txt]))
-        Int    CUDLL_total_raw_reads           = read_int(select_first([MergeFinalBams.raw_read_count_txt]))
     }
 }
 
