@@ -9,6 +9,8 @@ version 1.0
 # families and writes the tie tables every shard then uses.
 # Each shard is cut again into batches of whole buckets (batch_reads); collapse loads, collapses and frees one batch at a time, so
 # its memory follows the largest batch (~3 GB at 4 M reads), not the shard, and the shard size only sets the task length.
+# Consecutive shards are then grouped up to target_records_per_group records: one group = one alignment task and, sorted, one
+# CUDLL input (shards hold disjoint bucket intervals, so every CB is in exactly one group; no barcode re-sharding needed).
 
 workflow PreAlignmentCollapse {
     input {
@@ -22,6 +24,7 @@ workflow PreAlignmentCollapse {
         Int batch_reads = 4000000            # reads loaded at once (~0.55 GB per M; a bucket larger than this is its own batch); 0 = whole shard
         Boolean calibrate = true             # tie tables from the first shard's families (else the tables compiled into collapse)
         Int ref_end_tol = 2
+        Int target_records_per_group = 6000000 # records per alignment / CUDLL group (a shard above it is its own group)
         String extra_collapse_args = ""
 
         String machine_type = "c3d-highcpu-8" # 16 GB; fallback c3d-highcpu-16 (threads follow the machine's vCPUs)
@@ -73,8 +76,29 @@ workflow PreAlignmentCollapse {
         }
     }
 
+    call Group_Shards {
+        input:
+            logs = Collapse_Shard.log,
+            target_records = target_records_per_group,
+            docker = docker
+    }
+
+    scatter (g in range(length(Group_Shards.groups))) {
+        scatter (i in Group_Shards.groups[g]) {
+            File group_member = Collapse_Shard.records[i]
+        }
+        Array[File] group_fastq_list = group_member
+        String group_name = sample_name + ".group" + (g + 1)
+        File group_header = select_first([Collapse_Shard.header_lines[0]])
+    }
+
     output {
         Array[File] collapsed_fastqs = Collapse_Shard.records
+        # for Minimap2_LR_fastq_list_from_set: sample_names, fastq_pairs, header_lines
+        Array[String] group_names = group_name
+        Array[Array[File]] group_fastqs = group_fastq_list
+        Array[File] group_headers = group_header
+        File group_plan = Group_Shards.summary
         Array[File] collapse_stats = Collapse_Shard.log
         File shard_plan = Plan_Shards.summary
         File? tie_tables = calibration.tie_tables
@@ -113,6 +137,49 @@ task Plan_Shards {
         docker: docker
         cpu: 1
         memory: "2 GB"
+        disks: "local-disk 10 HDD"
+        preemptible: 3
+    }
+}
+
+task Group_Shards {
+    input {
+        Array[File] logs # collapse logs, shard order ("[collapse] records N;")
+        Int target_records
+        String docker
+    }
+
+    command <<<
+        set -euo pipefail
+        python3 - ~{target_records} ~{sep=' ' logs} <<'PY'
+        import json, re, sys
+        target, logs = int(sys.argv[1]), sys.argv[2:]
+        n = []
+        for f in logs:
+            m = re.findall(r"\] records (\d+);", open(f).read())
+            if not m: sys.exit(f"{f}: no record count")
+            n.append(int(m[-1]))
+        groups, cur, acc = [], [], 0
+        for i, r in enumerate(n): # consecutive shards; close a group when the next shard would pass the target
+            if cur and acc + r > target: groups.append(cur); cur, acc = [], 0
+            cur.append(i); acc += r
+        if cur: groups.append(cur)
+        json.dump(groups, open("groups.json", "w"))
+        with open("group_plan.tsv", "w") as o:
+            o.write("group\tshards\trecords\n")
+            for g, idx in enumerate(groups, 1): o.write(f"{g}\t{','.join(str(i + 1) for i in idx)}\t{sum(n[i] for i in idx)}\n")
+        PY
+    >>>
+
+    output {
+        Array[Array[Int]] groups = read_json("groups.json")
+        File summary = "group_plan.tsv"
+    }
+
+    runtime {
+        docker: docker
+        cpu: 1
+        memory: "1 GB"
         disks: "local-disk 10 HDD"
         preemptible: 3
     }
