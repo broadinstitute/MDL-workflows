@@ -22,6 +22,20 @@ workflow CUDLL_scattered {
         Boolean prune_pg_header_merge_final_bams = false
         String mitochondrial_contig_name = "chrM"
 
+        # Pass-1 preset (cudll_local_overlap -x): sbx-5p / sbx-3p (one-edit stage + posterior stage; need a calibration file), pb-5p / pb-3p
+        # (PacBio, no posterior stage). With a preset, --priming and the UMI flag are not passed (the preset sets them); without, as before.
+        String? preset
+        # Calibration of the posterior stage (sbx-5p / sbx-3p): a bare pass-1 run (--calib-out) on ONE group gives the file for every shard.
+        # Give calibration_file to reuse a file instead (e.g. of another run of the same library).
+        File? calibration_file
+        Int calibration_shard_index = 0
+        File? calibration_cells        # cells of the calibration (default: barcodes with >= calibration_min_umis molecules)
+        Int? calibration_min_umis      # default of cudll_local_overlap: 1000
+        File? calibration_loci         # 5' only: gene loci (default: connected stretches of overlapping spans)
+        Int? calibration_cpu
+        Int? calibration_memory_gb
+        String? local_overlap_extra_args   # appended to both pass-1 command lines (e.g. "--tags-template-only")
+
         Int? cpu
         Int? memory_gb
         Int? local_overlap_mito_cpu
@@ -35,6 +49,31 @@ workflow CUDLL_scattered {
 
     Boolean mito_memory_auto_available = local_overlap_mito_memory_auto && defined(mito_memory_gb_per_shard) && length(select_first([mito_memory_gb_per_shard])) == length(input_bams)
     Boolean need_index = !defined(input_bais) || length(select_first([input_bais])) != length(input_bams)
+    String preset_name = select_first([preset, ""])
+    Boolean preset_needs_calibration = preset_name == "sbx-5p" || preset_name == "sbx-3p"
+
+    if (preset_needs_calibration && !defined(calibration_file)) {
+        if (need_index) {
+            call CreateIndex as CalibrationIndex { input: input_bam = input_bams[calibration_shard_index], docker_image = docker_image_cudll }
+        }
+        File calibration_bai = if need_index then select_first([CalibrationIndex.bam_index]) else select_first([input_bais])[calibration_shard_index]
+        call Calibrate {
+            input:
+                input_bam = input_bams[calibration_shard_index],
+                input_bai = calibration_bai,
+                preset = preset_name,
+                barcode_tag = barcode_tag,
+                umi_tag = umi_tag,
+                mitochondrial_contig_name = mitochondrial_contig_name,
+                calibration_cells = calibration_cells,
+                calibration_min_umis = calibration_min_umis,
+                calibration_loci = calibration_loci,
+                cpu = calibration_cpu,
+                memory_gb = calibration_memory_gb,
+                docker_image = docker_image_cudll
+        }
+    }
+    File? calibration = if defined(calibration_file) then calibration_file else Calibrate.calibration_file
 
     scatter (bam_idx in range(length(input_bams))) {
         File input_bam = input_bams[bam_idx]
@@ -63,6 +102,9 @@ workflow CUDLL_scattered {
                 tags = tags,
                 no_consensus = no_consensus,
                 umi_allow_indel = umi_allow_indel,
+                preset = preset,
+                calibration = calibration,
+                extra_args = local_overlap_extra_args,
                 emit_supplementary_alignments = emit_supplementary_alignments,
                 emit_consensus_sorted = emit_consensus_sorted,
                 mitochondrial_only = false,
@@ -85,6 +127,9 @@ workflow CUDLL_scattered {
                 tags = tags,
                 no_consensus = no_consensus,
                 umi_allow_indel = umi_allow_indel,
+                preset = preset,
+                calibration = calibration,
+                extra_args = local_overlap_extra_args,
                 emit_supplementary_alignments = emit_supplementary_alignments,
                 emit_consensus_sorted = emit_consensus_sorted,
                 mitochondrial_only = true,
@@ -161,6 +206,7 @@ workflow CUDLL_scattered {
         # One per shard, in the order of input_bams; empty unless emit_fusion_umi_tables.
         Array[File]  CUDLL_fusion_umi_tables   = select_all(CrossLocus.fusion_umi_table)
         Int    CUDLL_total_reads               = read_int(select_first([MergeFinalBams.read_count_txt]))
+        File?  CUDLL_calibration               = calibration
     }
 }
 
@@ -191,6 +237,115 @@ task CreateIndex {
     }
 }
 
+task Calibrate {
+    # Bare pass-1 run (first UMI stage of the preset, no consensus, no records) over every contig but the mitochondrial one; writes the
+    # calibration file of the posterior stage for all shards of the run (cudll_local_overlap --calib-out).
+    input {
+        File input_bam
+        File input_bai
+        String preset
+        String barcode_tag
+        String umi_tag
+        String mitochondrial_contig_name = "chrM"
+        File? calibration_cells
+        Int? calibration_min_umis
+        File? calibration_loci
+
+        Int? cpu
+        Int? memory_gb
+
+        String docker_image
+    }
+
+    # Measured on c3d (2026-12-03): a 3' group of 254 M raw reads takes ~5 min on 4 vCPU with 9.4 GB; a 5' group of 292 M raw reads with
+    # immunoglobulin-rich cells needed 40.5 GB (reads waiting for the workers). Raise memory_gb for such groups.
+    Int task_cpu = select_first([cpu, 4])
+    Int task_memory_gb = select_first([memory_gb, 32])
+    # C3D has no custom shape; round up to the nearest fixed tier (4/8/16/30/60/90/180/360).
+    Int cpu_tier = if task_cpu <= 4 then 4
+        else if task_cpu <= 8 then 8
+        else if task_cpu <= 16 then 16
+        else if task_cpu <= 30 then 30
+        else if task_cpu <= 60 then 60
+        else if task_cpu <= 90 then 90
+        else if task_cpu <= 180 then 180
+        else 360
+    Int mem_tier = if task_memory_gb <= 32 then 4
+        else if task_memory_gb <= 64 then 8
+        else if task_memory_gb <= 128 then 16
+        else if task_memory_gb <= 240 then 30
+        else if task_memory_gb <= 480 then 60
+        else if task_memory_gb <= 720 then 90
+        else if task_memory_gb <= 1440 then 180
+        else 360
+    Int effective_cpu = if cpu_tier >= mem_tier then cpu_tier else mem_tier
+    # c3d-highcpu RAM is non-uniform per tier; use exact values.
+    Int highcpu_ram = if effective_cpu == 4 then 8
+        else if effective_cpu == 8 then 16
+        else if effective_cpu == 16 then 32
+        else if effective_cpu == 30 then 59
+        else if effective_cpu == 60 then 118
+        else if effective_cpu == 90 then 177
+        else if effective_cpu == 180 then 354
+        else 708
+    String machine_type = if task_memory_gb <= highcpu_ram
+        then "c3d-highcpu-${effective_cpu}"
+        else if task_memory_gb <= effective_cpu * 4
+        then "c3d-standard-${effective_cpu}"
+        else "c3d-highmem-${effective_cpu}"
+
+    String cells_arg = if defined(calibration_cells) then "--calib-cells " + select_first([calibration_cells]) else ""
+    String min_umis_arg = if defined(calibration_min_umis) then "--calib-min-umis " + select_first([calibration_min_umis]) else ""
+    String loci_arg = if defined(calibration_loci) then "--calib-loci " + select_first([calibration_loci]) else ""
+    Int disk_gb = ceil(size(input_bam, "GB")) + 20
+
+    command <<<
+        set -euo pipefail
+
+        mv "~{input_bam}" "~{basename(input_bam)}"
+        mv "~{input_bai}" "~{basename(input_bam)}.bai"
+
+        chrom_list=$(samtools view -H "~{basename(input_bam)}" | awk -v mito="~{mitochondrial_contig_name}" '
+            $1 == "@SQ" {
+                for (i = 2; i <= NF; ++i) {
+                    if ($i ~ /^SN:/) {
+                        contig = substr($i, 4)
+                        if (contig != mito) { out = (out == "" ? contig : out " " contig) }
+                        break
+                    }
+                }
+            }
+            END { print out }
+        ')
+
+        cudll_local_overlap \
+            -i "~{basename(input_bam)}" \
+            -o calibration_bare_run.bam \
+            -t ~{effective_cpu} \
+            -c "${chrom_list}" \
+            --barcode ~{barcode_tag} \
+            --umi ~{umi_tag} \
+            -x ~{preset} \
+            ~{cells_arg} \
+            ~{min_umis_arg} \
+            ~{loci_arg} \
+            --calib-out calibration.txt
+        rm -f calibration_bare_run.bam
+    >>>
+
+    output {
+        File calibration_file = "calibration.txt"
+    }
+
+    # GCP Batch rejects predefinedMachineType + explicit cpu/memory together; omit them.
+    runtime {
+        docker: docker_image
+        disks: "local-disk ~{disk_gb} SSD"
+        predefinedMachineType: "~{machine_type}"
+        preemptible: 3
+    }
+}
+
 task LocalOverlap {
     input {
         File input_bam
@@ -209,6 +364,9 @@ task LocalOverlap {
         Boolean emit_consensus_sorted
         Boolean mitochondrial_only = false
         String mitochondrial_contig_name = "chrM"
+        String? preset
+        File? calibration
+        String? extra_args
 
         Int? cpu
         Int? memory_gb
@@ -255,6 +413,10 @@ task LocalOverlap {
     String supplementary_alignments_bam_path = output_prefix + ".supplementary_alignments.bam"
     String supplementary_alignments_arg = if emit_supplementary_alignments then "--sa-read-bam " + supplementary_alignments_bam_path else ""
     String umi_flag = if umi_allow_indel then "--umi-allow-indel" else "--umi-hamming-only"
+    # With a preset, the preset sets the priming and the UMI rule (an explicit flag would override it).
+    String mode_args = if defined(preset) then "-x " + select_first([preset]) else "--priming " + priming + " " + umi_flag
+    String calibration_arg = if defined(calibration) then "--calib " + select_first([calibration]) else ""
+    String extra_arg = select_first([extra_args, ""])
     # Peak is the CB-sort merge: input + temp shards (level 1, CB-scattered, ~1.8x input observed) + output (>= input).
     Int disk_gb = ceil(size(input_bam, "GB") * 5) + 20
 
@@ -313,8 +475,9 @@ task LocalOverlap {
                     -t ~{effective_cpu} \
                     --barcode ~{barcode_tag} \
                     --umi ~{umi_tag} \
-                    --priming ~{priming} \
-                    ~{umi_flag} \
+                    ~{mode_args} \
+                    ~{calibration_arg} \
+                    ~{extra_arg} \
                     --cb-sorted-input | \
                 samtools sort --no-PG -@ 4 -t ~{barcode_tag} \
                 -o "~{output_prefix}.consensus.bam" -
@@ -330,8 +493,9 @@ task LocalOverlap {
                 -c "${chrom_list}" \
                 --barcode ~{barcode_tag} \
                 --umi ~{umi_tag} \
-                --priming ~{priming} \
-                ~{umi_flag} | \
+                ~{mode_args} \
+                ~{calibration_arg} \
+                ~{extra_arg} | \
                 samtools sort --no-PG -@ 4 -t ~{barcode_tag} \
                 -o "~{output_prefix}.consensus.bam" -
         fi
