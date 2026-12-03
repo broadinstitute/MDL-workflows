@@ -15,8 +15,7 @@ workflow FusionRegroup {
         String priming                 # 5p | 3p (as for CUDLL)
         Int ref_end_tol = 2
         String extra_args = ""         # other collapse options
-        Int threads = 8
-        Int memory_gb = 32             # collapse keeps only the listed reads (~0.55 GB per million)
+        String? machine_type           # default per shard: c3d-standard-8 (32 GB), or c3d-highmem-8 (64 GB) when the table predicts > 24 GB
         String docker_image            # precollapse >= 0.2.0 (collapse --regroup)
     }
 
@@ -28,8 +27,7 @@ workflow FusionRegroup {
                 priming = priming,
                 ref_end_tol = ref_end_tol,
                 extra_args = extra_args,
-                threads = threads,
-                memory_gb = memory_gb,
+                machine_type = machine_type,
                 docker_image = docker_image
         }
     }
@@ -54,18 +52,21 @@ task Regroup {
         String priming
         Int ref_end_tol
         String extra_args
-        Int threads
-        Int memory_gb
+        String? machine_type
         String docker_image
     }
 
     String prefix = basename(input_bam, ".bam")
+    # collapse keeps only the listed reads: peak ~0.37 GB per MB of gzip table (3p group: 41 MB -> 15 GB; 5p: well below)
+    Float est_gb = 0.37 * size(umi_table, "MB") + 1
+    String machine = select_first([machine_type, if est_gb > 24 then "c3d-highmem-8" else "c3d-standard-8"])
     Int disk_gb = ceil(size(input_bam, "GB") + size(umi_table, "GB")) + 20
 
     command <<<
         set -euo pipefail
-        collapse -p ~{priming} -t ~{threads} --ref-end-tol ~{ref_end_tol} ~{extra_args} --regroup ~{umi_table} \
-            -o ~{prefix}.fusion_records.fq.gz ~{input_bam} 2> ~{prefix}.collapse.log
+        echo "machine ~{machine}, estimated peak ~{est_gb} GB" > ~{prefix}.collapse.log
+        collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --regroup ~{umi_table} \
+            -o ~{prefix}.fusion_records.fq.gz ~{input_bam} 2>> ~{prefix}.collapse.log
     >>>
 
     output {
@@ -73,10 +74,10 @@ task Regroup {
         File collapse_log = "~{prefix}.collapse.log"
     }
 
+    # cpu/memory omitted: GCP Batch mishandles predefinedMachineType together with explicit cpu/memory
     runtime {
         docker: docker_image
-        cpu: threads
-        memory: "~{memory_gb} GB"
+        predefinedMachineType: machine
         disks: "local-disk ~{disk_gb} SSD"
         preemptible: 2
     }
