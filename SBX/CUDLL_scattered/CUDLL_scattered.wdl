@@ -51,6 +51,10 @@ workflow CUDLL_scattered {
     Boolean need_index = !defined(input_bais) || length(select_first([input_bais])) != length(input_bams)
     String preset_name = select_first([preset, ""])
     Boolean preset_needs_calibration = preset_name == "sbx-5p" || preset_name == "sbx-3p"
+    # Pass 2 follows the preset's UMI rule (3' presets allow one-base indels, 5' presets do not); without a preset, umi_allow_indel.
+    Boolean cross_locus_umi_allow_indel = if preset_name == "sbx-3p" || preset_name == "pb-3p" then true
+        else if preset_name == "sbx-5p" || preset_name == "pb-5p" then false
+        else umi_allow_indel
 
     if (preset_needs_calibration && !defined(calibration_file)) {
         if (need_index) {
@@ -162,7 +166,7 @@ workflow CUDLL_scattered {
                 barcode_tag = barcode_tag,
                 umi_tag = umi_tag,
                 identity = identity,
-                umi_allow_indel = umi_allow_indel,
+                umi_allow_indel = cross_locus_umi_allow_indel,
                 emit_fusion_umi_table = emit_fusion_umi_tables,
                 cpu = cpu,
                 memory_gb = memory_gb,
@@ -258,7 +262,8 @@ task Calibrate {
     }
 
     # Measured on c3d (2026-12-03): a 3' group of 254 M raw reads takes ~5 min on 4 vCPU with 9.4 GB; a 5' group of 292 M raw reads with
-    # immunoglobulin-rich cells needed 40.5 GB (reads waiting for the workers). Raise memory_gb for such groups.
+    # immunoglobulin-rich cells needed 40.5 GB (reads waiting for the workers): the default fits 3' groups; for raw 5' groups with such cells
+    # set calibration_memory_gb = 64 (c3d-highmem-8) until precollapsed input is sized.
     Int task_cpu = select_first([cpu, 4])
     Int task_memory_gb = select_first([memory_gb, 32])
     # C3D has no custom shape; round up to the nearest fixed tier (4/8/16/30/60/90/180/360).
@@ -294,9 +299,7 @@ task Calibrate {
         then "c3d-standard-${effective_cpu}"
         else "c3d-highmem-${effective_cpu}"
 
-    String cells_arg = if defined(calibration_cells) then "--calib-cells " + select_first([calibration_cells]) else ""
     String min_umis_arg = if defined(calibration_min_umis) then "--calib-min-umis " + select_first([calibration_min_umis]) else ""
-    String loci_arg = if defined(calibration_loci) then "--calib-loci " + select_first([calibration_loci]) else ""
     Int disk_gb = ceil(size(input_bam, "GB")) + 20
 
     command <<<
@@ -326,9 +329,9 @@ task Calibrate {
             --barcode ~{barcode_tag} \
             --umi ~{umi_tag} \
             -x ~{preset} \
-            ~{cells_arg} \
+            ~{if defined(calibration_cells) then "--calib-cells \"" + select_first([calibration_cells]) + "\"" else ""} \
             ~{min_umis_arg} \
-            ~{loci_arg} \
+            ~{if defined(calibration_loci) then "--calib-loci \"" + select_first([calibration_loci]) + "\"" else ""} \
             --calib-out calibration.txt
         rm -f calibration_bare_run.bam
     >>>
@@ -415,7 +418,6 @@ task LocalOverlap {
     String umi_flag = if umi_allow_indel then "--umi-allow-indel" else "--umi-hamming-only"
     # With a preset, the preset sets the priming and the UMI rule (an explicit flag would override it).
     String mode_args = if defined(preset) then "-x " + select_first([preset]) else "--priming " + priming + " " + umi_flag
-    String calibration_arg = if defined(calibration) then "--calib " + select_first([calibration]) else ""
     String extra_arg = select_first([extra_args, ""])
     # Peak is the CB-sort merge: input + temp shards (level 1, CB-scattered, ~1.8x input observed) + output (>= input).
     Int disk_gb = ceil(size(input_bam, "GB") * 5) + 20
@@ -476,7 +478,7 @@ task LocalOverlap {
                     --barcode ~{barcode_tag} \
                     --umi ~{umi_tag} \
                     ~{mode_args} \
-                    ~{calibration_arg} \
+                    ~{if defined(calibration) then "--calib \"" + select_first([calibration]) + "\"" else ""} \
                     ~{extra_arg} \
                     --cb-sorted-input | \
                 samtools sort --no-PG -@ 4 -t ~{barcode_tag} \
@@ -494,7 +496,7 @@ task LocalOverlap {
                 --barcode ~{barcode_tag} \
                 --umi ~{umi_tag} \
                 ~{mode_args} \
-                ~{calibration_arg} \
+                ~{if defined(calibration) then "--calib \"" + select_first([calibration]) + "\"" else ""} \
                 ~{extra_arg} | \
                 samtools sort --no-PG -@ 4 -t ~{barcode_tag} \
                 -o "~{output_prefix}.consensus.bam" -
