@@ -506,6 +506,8 @@ task CrossLocus {
     command <<<
         set -euo pipefail
 
+        # --min-ud-support 1 --no-alias-support-ratio --overlap-guard: the decided pass-2 set (the defaults of cudll_cross_locus from
+        # 2026-12-03; given explicitly so older images behave the same).
         cudll_cross_locus \
             -i "~{consensus_bam}" \
             -o - \
@@ -515,6 +517,9 @@ task CrossLocus {
             --identity ~{identity} \
             ~{umi_flag} \
             ~{fusion_umi_table_arg} \
+            --min-ud-support 1 \
+            --no-alias-support-ratio \
+            --overlap-guard \
             --rank-by-aligned-bases | \
             samtools sort --no-PG --write-index -@ 4 \
             -o "~{output_prefix}.consensus.homology_dedup.sorted.bam##idx##~{output_prefix}.consensus.homology_dedup.sorted.bam.bai" \
