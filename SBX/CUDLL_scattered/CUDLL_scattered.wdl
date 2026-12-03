@@ -590,8 +590,8 @@ task MergeFinalBams {
         fi
 
         if [ "~{count_reads}" = "true" ]; then
-            # Final BAM holds only primary records (secondaries dropped, supplementary flag cleared), so the mapped column of idxstats is the read count.
-            samtools idxstats "~{output_name}" | awk '{n += $3} END {print n + 0}' > read_count.txt
+            # Molecules: the final BAM also has records for supplementary pieces of chimeras (DC = DS); count the others.
+            samtools view -c -@ 4 -F 0x904 -e '![DS] || [DC] > [DS]' "~{output_name}" > read_count.txt
         fi
     >>>
 
