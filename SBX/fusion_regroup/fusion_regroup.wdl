@@ -10,14 +10,14 @@ version 1.0
 workflow FusionRegroup {
     input {
         Array[File]+ input_bams        # CUDLL_scattered input_bams (aligned reads)
-        Array[File]+ fusion_umi_tables # CUDLL's fusion UMI table per shard, same order as input_bams
+        Array[File]+ fusion_umi_tables # CUDLL_scattered CUDLL_fusion_umi_tables (emit_fusion_umi_tables = true), same order as input_bams
         String sample_name
         String priming                 # 5p | 3p (as for CUDLL)
         Int ref_end_tol = 2
         String extra_args = ""         # other collapse options
         Int threads = 8
         Int memory_gb = 32             # collapse keeps only the listed reads (~0.55 GB per million)
-        String docker_image
+        String docker_image            # precollapse >= 0.2.0 (collapse --regroup)
     }
 
     scatter (i in range(length(input_bams))) {
