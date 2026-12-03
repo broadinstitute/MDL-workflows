@@ -125,7 +125,7 @@ workflow stringtie_merge {
     }
 
     String docker = "us.gcr.io/broad-dsde-methods/kockan/stringtie@sha256:ca2a163c7acdcacba741ea98d573080c15f153de18bd1566d24e8d2f1729ce89"
-    File monitoringScript = "gs://broad-dsde-methods-tbrookin/cromwell_monitoring_script2.sh"
+    File monitoringScript = "gs://mdl-refs/util/cromwell_monitoring_script2.sh"
 
     # combine all StringTie assemblies into a unique one
     call stringtie_merge {
