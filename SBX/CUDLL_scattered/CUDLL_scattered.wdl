@@ -11,10 +11,12 @@ workflow CUDLL_scattered {
         String barcode_tag = "CB"
         String umi_tag = "UB"
         Float identity = 0.95
-        String priming
+        # Pass-1 preset (cudll_local_overlap -x), required: sbx-5p / sbx-3p (one-edit stage + posterior stage, with a calibration file),
+        # pb-5p / pb-3p (PacBio, no posterior stage). The preset sets the priming and the UMI rule of both passes; any option of
+        # local_overlap_extra_args / cross_locus_extra_args takes precedence.
+        String preset
         String? tags
         Boolean no_consensus = false
-        Boolean umi_allow_indel = false
         Boolean emit_supplementary_alignments = true
         Boolean emit_consensus_sorted = false
         # One gzip table per shard of the UMIs of each chimeric molecule (cudll_cross_locus --fusion-umi-table), for the fusion regroup workflow.
@@ -22,9 +24,8 @@ workflow CUDLL_scattered {
         Boolean prune_pg_header_merge_final_bams = false
         String mitochondrial_contig_name = "chrM"
 
-        # Pass-1 preset (cudll_local_overlap -x): sbx-5p / sbx-3p (one-edit stage + posterior stage; need a calibration file), pb-5p / pb-3p
-        # (PacBio, no posterior stage). With a preset, --priming and the UMI flag are not passed (the preset sets them); without, as before.
-        String? preset
+        # No posterior stage (cudll_local_overlap --no-umi-posterior): the one-edit stage of the preset alone, no calibration step. Off by default.
+        Boolean no_calibration = false
         # Calibration of the posterior stage (sbx-5p / sbx-3p): a bare pass-1 run (--calib-out) on ONE group gives the file for every shard.
         # Give calibration_file to reuse a file instead (e.g. of another run of the same library).
         File? calibration_file
@@ -35,6 +36,7 @@ workflow CUDLL_scattered {
         Int? calibration_cpu
         Int? calibration_memory_gb
         String? local_overlap_extra_args   # appended to both pass-1 command lines (e.g. "--tags-template-only")
+        String? cross_locus_extra_args     # appended to the pass-2 command line (e.g. "--no-overlap-guard")
 
         Int? cpu
         Int? memory_gb
@@ -49,12 +51,9 @@ workflow CUDLL_scattered {
 
     Boolean mito_memory_auto_available = local_overlap_mito_memory_auto && defined(mito_memory_gb_per_shard) && length(select_first([mito_memory_gb_per_shard])) == length(input_bams)
     Boolean need_index = !defined(input_bais) || length(select_first([input_bais])) != length(input_bams)
-    String preset_name = select_first([preset, ""])
-    Boolean preset_needs_calibration = preset_name == "sbx-5p" || preset_name == "sbx-3p"
-    # Pass 2 follows the preset's UMI rule (3' presets allow one-base indels, 5' presets do not); without a preset, umi_allow_indel.
-    Boolean cross_locus_umi_allow_indel = if preset_name == "sbx-3p" || preset_name == "pb-3p" then true
-        else if preset_name == "sbx-5p" || preset_name == "pb-5p" then false
-        else umi_allow_indel
+    Boolean preset_needs_calibration = (preset == "sbx-5p" || preset == "sbx-3p") && !no_calibration
+    # Pass 2 follows the preset's UMI rule: 3' presets allow one-base indels, 5' presets do not.
+    Boolean cross_locus_umi_allow_indel = preset == "sbx-3p" || preset == "pb-3p"
 
     if (preset_needs_calibration && !defined(calibration_file)) {
         if (need_index) {
@@ -65,7 +64,7 @@ workflow CUDLL_scattered {
             input:
                 input_bam = input_bams[calibration_shard_index],
                 input_bai = calibration_bai,
-                preset = preset_name,
+                preset = preset,
                 barcode_tag = barcode_tag,
                 umi_tag = umi_tag,
                 mitochondrial_contig_name = mitochondrial_contig_name,
@@ -77,7 +76,10 @@ workflow CUDLL_scattered {
                 docker_image = docker_image_cudll
         }
     }
-    File? calibration = if defined(calibration_file) then calibration_file else Calibrate.calibration_file
+    if (preset_needs_calibration) {
+        File? calibration_used = if defined(calibration_file) then calibration_file else Calibrate.calibration_file
+    }
+    File? calibration = calibration_used
 
     scatter (bam_idx in range(length(input_bams))) {
         File input_bam = input_bams[bam_idx]
@@ -102,11 +104,10 @@ workflow CUDLL_scattered {
                 output_prefix = shard_prefix + ".non_mito",
                 barcode_tag = barcode_tag,
                 umi_tag = umi_tag,
-                priming = priming,
                 tags = tags,
                 no_consensus = no_consensus,
-                umi_allow_indel = umi_allow_indel,
                 preset = preset,
+                no_umi_posterior = no_calibration,
                 calibration = calibration,
                 extra_args = local_overlap_extra_args,
                 emit_supplementary_alignments = emit_supplementary_alignments,
@@ -127,11 +128,10 @@ workflow CUDLL_scattered {
                 output_prefix = shard_prefix + ".mito",
                 barcode_tag = barcode_tag,
                 umi_tag = umi_tag,
-                priming = priming,
                 tags = tags,
                 no_consensus = no_consensus,
-                umi_allow_indel = umi_allow_indel,
                 preset = preset,
+                no_umi_posterior = no_calibration,
                 calibration = calibration,
                 extra_args = local_overlap_extra_args,
                 emit_supplementary_alignments = emit_supplementary_alignments,
@@ -168,6 +168,7 @@ workflow CUDLL_scattered {
                 identity = identity,
                 umi_allow_indel = cross_locus_umi_allow_indel,
                 emit_fusion_umi_table = emit_fusion_umi_tables,
+                extra_args = cross_locus_extra_args,
                 cpu = cpu,
                 memory_gb = memory_gb,
                 docker_image = docker_image_cudll
@@ -359,15 +360,14 @@ task LocalOverlap {
         String output_prefix
         String barcode_tag
         String umi_tag
-        String priming
+        String preset
         String? tags
         Boolean no_consensus
-        Boolean umi_allow_indel = false
         Boolean emit_supplementary_alignments
         Boolean emit_consensus_sorted
         Boolean mitochondrial_only = false
         String mitochondrial_contig_name = "chrM"
-        String? preset
+        Boolean no_umi_posterior = false
         File? calibration
         String? extra_args
 
@@ -415,9 +415,8 @@ task LocalOverlap {
     String tags_arg = if defined(tags) then "--tags " + tags else ""
     String supplementary_alignments_bam_path = output_prefix + ".supplementary_alignments.bam"
     String supplementary_alignments_arg = if emit_supplementary_alignments then "--sa-read-bam " + supplementary_alignments_bam_path else ""
-    String umi_flag = if umi_allow_indel then "--umi-allow-indel" else "--umi-hamming-only"
-    # With a preset, the preset sets the priming and the UMI rule (an explicit flag would override it).
-    String mode_args = if defined(preset) then "-x " + select_first([preset]) else "--priming " + priming + " " + umi_flag
+    # The preset sets the priming and the UMI rule; extra_args come after it and take precedence.
+    String mode_args = "-x " + preset + (if no_umi_posterior then " --no-umi-posterior" else "")
     String extra_arg = select_first([extra_args, ""])
     # Peak is the CB-sort merge: input + temp shards (level 1, CB-scattered, ~1.8x input observed) + output (>= input).
     Int disk_gb = ceil(size(input_bam, "GB") * 5) + 20
@@ -463,8 +462,8 @@ task LocalOverlap {
             }
         ')
 
-        if [ "~{mitochondrial_only}" = "true" ] && [ "~{priming}" != "auto" ]; then
-            # --cb-sorted-input bounds memory by per-CB depth; skipped for priming=auto (calibration needs random access).
+        if [ "~{mitochondrial_only}" = "true" ]; then
+            # --cb-sorted-input bounds memory by per-CB depth (every preset fixes the priming, so no priming=auto path).
             samtools view -h --no-PG -u -@ 1 "~{basename(input_bam)}" "${chrom_list}" | \
                 samtools sort --no-PG -u -@ 4 -t ~{barcode_tag} | \
                 cudll_local_overlap \
@@ -622,6 +621,7 @@ task CrossLocus {
         Float identity
         Boolean umi_allow_indel = false
         Boolean emit_fusion_umi_table = false
+        String? extra_args
 
         Int? cpu
         Int? memory_gb
@@ -686,7 +686,8 @@ task CrossLocus {
             --min-ud-support 1 \
             --no-alias-support-ratio \
             --overlap-guard \
-            --rank-by-aligned-bases | \
+            --rank-by-aligned-bases \
+            ~{select_first([extra_args, ""])} | \
             samtools sort --no-PG --write-index -@ 4 \
             -o "~{output_prefix}.consensus.homology_dedup.sorted.bam##idx##~{output_prefix}.consensus.homology_dedup.sorted.bam.bai" \
             -
