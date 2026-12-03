@@ -1,8 +1,12 @@
 version 1.1
 
 task BC_Correct_Pass1 {
+    # One task = a group of raw FASTQ shards, run as `lanes` parallel streams (pass1_lanes.sh): each lane streams its shards
+    # through trim_split_nocap_extracttags.sh into one bc_correct_split (a thread per lane). Outputs one matched + one
+    # unmatched FASTQ per lane (never concatenated: no rewrite) and one counts table / readstats / trim stats per task.
     input {
-        File input_fastq
+        Array[File]+ input_fastqs
+        Int lanes = 2
         String sample_name
         String whitelist
         String bc_range
@@ -15,6 +19,9 @@ task BC_Correct_Pass1 {
         Int min_trimmed_len
         Boolean qual_tags = true
         Boolean revcomp_trimmed = false
+        Boolean rescue_start_adapter = false
+        String out_format = "fastq" # fastq (gzip) | bam (unaligned BAM, BGZF): matched reads
+        Int buckets = 0 # bam only: > 0 = bucket-ordered BAM (bucket = CB hash) + a .bkt index per file
         String docker
 
         String poly_logic = ""
@@ -36,14 +43,17 @@ task BC_Correct_Pass1 {
     String poly_err_arg = if (poly_err != "") then ("--poly-err " + poly_err) else ""
     String poly_logic_arg = if (poly_enabled) then ("--poly-logic " + resolved_poly_logic) else ""
     String qual_tags_arg = if (qual_tags) then "--qual-tags" else ""
+    String rescue_arg = if (rescue_start_adapter) then "--rescue-start-adapter" else ""
     String revcomp_arg = if (revcomp_trimmed) then "--revcomp-trimmed" else ""
+    String out_format_arg = if (out_format == "bam") then "--out-format bam --pg-version " + docker + (if (buckets > 0) then " --buckets " + buckets else "") else "" # flags only for bam: fastq runs on older images too
+    String out_ext = if (out_format == "bam") then "bam" else "fastq.gz"
 
     String trimmed_prefix = sample_name
     String counts_table_name = trimmed_prefix + ".whitelist.counts.txt.gz"
-    String matched_fastq_path = trimmed_prefix + ".matched.fastq.gz"
-    String unmatched_fastq_path = trimmed_prefix + ".unmatched.fastq.gz"
 
-    Int diskGB = select_first([disk_size_gb, ceil(size(input_fastq, "GB") * 3 + 20)])
+    # localized shards + outputs (written once, measured 0.60-0.86 x the gz input) + margin; bucket-ordered output also holds a
+    # temporary copy of the blocks until they are written in bucket order
+    Int diskGB = select_first([disk_size_gb, ceil(size(input_fastqs, "GB") * (if (out_format == "bam" && buckets > 0) then 2.8 else 1.8) + 10)])
 
     command <<<
         set -euo pipefail
@@ -53,43 +63,23 @@ task BC_Correct_Pass1 {
           exit 1
         fi
 
-        /opt/pipeline/fastq_preprocessing_pipeline/trim_split_nocap_extracttags.sh \
-          --stdout-found \
-          -i ~{input_fastq} \
-          -o ~{trimmed_prefix} \
-          -t 2 \
-          -a ~{end_adapter} \
-          -g ~{start_adapter} \
-          -e ~{endedness} \
-        | bc_correct_split \
-          --fastq4 \
-          --whitelist ~{whitelist} \
-          --outdir . \
-          --threads 2 \
-          --bc ~{bc_range} \
-          --umi ~{umi_range} \
-          --trim ~{trim_len} \
-          --min-post ~{min_post} \
-          --min-trimmed-len ~{min_trimmed_len} \
-          --pass 1 \
-          --counts-table ~{counts_table_name} \
-          --output-prefix ~{trimmed_prefix} \
-          ~{qual_tags_arg} \
-          ~{revcomp_arg} \
-          ~{poly_start_arg} \
-          ~{poly_window_arg} \
-          ~{poly_t_min_arg} \
-          ~{poly_a_min_arg} \
-          ~{poly_err_arg} \
-          ~{poly_logic_arg} \
-          -
+        # one thread per stage and lane (-t 1): the 4 vCPUs are shared by 2 lanes x (decompression, trimming, start filter) + bc_correct_split
+        /opt/pipeline/fastq_preprocessing_pipeline/pass1_lanes.sh \
+          --prefix ~{trimmed_prefix} \
+          --lanes ~{lanes} \
+          --trim-args "~{rescue_arg} -t 1 -a ~{end_adapter} -g ~{start_adapter} -e ~{endedness}" \
+          --bc-args "--fastq4 --whitelist ~{whitelist} --bc ~{bc_range} --umi ~{umi_range} --trim ~{trim_len} --min-post ~{min_post} --min-trimmed-len ~{min_trimmed_len} ~{qual_tags_arg} ~{revcomp_arg} ~{poly_start_arg} ~{poly_window_arg} ~{poly_t_min_arg} ~{poly_a_min_arg} ~{poly_err_arg} ~{poly_logic_arg} ~{out_format_arg}" \
+          ~{sep=" " input_fastqs}
         tail -n +2 "~{trimmed_prefix}_trim_stats.txt" | tr '\t\n' '=;' > "~{trimmed_prefix}_trim_stats.txt.oneline"
         tail -n +2 "~{trimmed_prefix}.pass1.readstats.txt" | tr '\t\n' '=;' > "~{trimmed_prefix}.pass1.readstats.txt.oneline"
     >>>
 
     output {
-        File matched_fastq = "~{matched_fastq_path}"
-        File unmatched_fastq = "~{unmatched_fastq_path}"
+        # one file per lane, lane order (fastq: plain gzip, `cat` streams the group as one FASTQ; bam: one unaligned BAM per lane,
+        # pass the files as a list). The unmatched files (pass-2 input) are gzip FASTQ in both formats.
+        Array[File] matched_fastqs = glob("~{trimmed_prefix}_lane*.matched.~{out_ext}")
+        Array[File] matched_bucket_index = glob("~{trimmed_prefix}_lane*.matched.bam.bkt") # bucket-ordered bam only (same order)
+        Array[File] unmatched_fastqs = glob("~{trimmed_prefix}_lane*.unmatched.fastq.gz")
         File counts_table = "~{counts_table_name}"
         File trim_stats = "~{trimmed_prefix}_trim_stats.txt"
         File read_stats = "~{trimmed_prefix}.pass1.readstats.txt"
@@ -143,38 +133,6 @@ task Merge_Whitelist_Counts {
         memory: "4 GB"
         predefinedMachineType: "n2d-custom-2-4096"
         disks: "local-disk ~{diskGB} SSD"
-        preemptible: 3
-    }
-}
-
-
-task Assert_Input_Size {
-    # Fails when raw_fastqs is empty or longer than the merge tree can collapse (merge_chunk_size^5).
-    input {
-        Int total_shards
-        Int capacity
-        String docker
-    }
-
-    command <<<
-        set -euo pipefail
-        if [ "~{total_shards}" -lt 1 ]; then
-          echo "ERROR: length(raw_fastqs) = 0. raw_fastqs/sample_names resolved to empty arrays." >&2
-          echo "If this was submitted against a Terra set entity, check whether it ran as a single call against the set (this.<set>) rather than expanded per-member -- an aggregation expression like this.<set>.raw_fastq only resolves on the set itself, not on an individual member." >&2
-          exit 1
-        fi
-        if [ "~{total_shards}" -gt "~{capacity}" ]; then
-          echo "ERROR: length(raw_fastqs) = ~{total_shards} exceeds ~{capacity}, the maximum this workflow's fixed 5-round, 10-way whitelist-counts merge tree can fully collapse to a single output file." >&2
-          echo "Increase merge_chunk_size, add another merge round, or split raw_fastqs into multiple workflow runs." >&2
-          exit 1
-        fi
-    >>>
-
-    runtime {
-        docker: docker
-        cpu: 1
-        memory: "1 GB"
-        predefinedMachineType: "n1-custom-1-1024"
         preemptible: 3
     }
 }
@@ -283,10 +241,13 @@ task Resolve_BC_Params_From_Config {
 
 
 task BC_Correct_Pass2 {
+    # One task = several pass-1 groups. Each group's unmatched lane files are streamed (cat into a FIFO, no copy) into one
+    # bc_correct_split pass 2 named after the group: one corrected FASTQ + readstats per group; `parallel` groups at a time.
     input {
-        File unmatched_fastq
+        Array[File] unmatched_fastqs
+        Array[String] unmatched_groups # group name of each unmatched file (same order); files of a group are consecutive
+        Int parallel = 2
         File counts_table
-        String sample_name
         String whitelist
         String bc_range
         String umi_range
@@ -296,6 +257,9 @@ task BC_Correct_Pass2 {
         Boolean qual_tags = true
         Boolean revcomp_trimmed = false
         Boolean generate_discarded = false
+        String out_format = "fastq" # fastq (gzip) | bam (unaligned BAM, BGZF): corrected / discarded reads
+        Array[String] upstream_pg = [] # bam: programs that ran before pass 2 ("NAME:COMMAND"), recorded as @PG lines
+        Int buckets = 0 # bam only: > 0 = bucket-ordered BAM + .bkt index
         String docker
 
         String poly_logic = ""
@@ -319,11 +283,10 @@ task BC_Correct_Pass2 {
     String qual_tags_arg = if (qual_tags) then "--qual-tags" else ""
     String revcomp_arg = if (revcomp_trimmed) then "--revcomp-trimmed" else ""
     String discard_arg = if (generate_discarded) then "--discarded" else "--no-discarded"
+    String out_format_arg = if (out_format == "bam") then "--out-format bam" + (if (buckets > 0) then " --buckets " + buckets else "") else ""
+    String out_ext = if (out_format == "bam") then "bam" else "fastq.gz"
 
-    String output_prefix = sample_name
-    String corrected_fastq_path = output_prefix + ".corrected.fastq.gz"
-
-    Int diskGB = select_first([disk_size_gb, ceil(size(unmatched_fastq, "GB") * 3 + 20)])
+    Int diskGB = select_first([disk_size_gb, ceil(size(unmatched_fastqs, "GB") * (if (out_format == "bam" && buckets > 0) then 2.5 else 2) + 20)])
 
     command <<<
         set -euo pipefail
@@ -333,37 +296,65 @@ task BC_Correct_Pass2 {
           exit 1
         fi
 
-        bc_correct_split \
-          --fastq4 \
-          --whitelist ~{whitelist} \
-          --outdir . \
-          --threads 2 \
-          --bc ~{bc_range} \
-          --umi ~{umi_range} \
-          --trim ~{trim_len} \
-          --min-post ~{min_post} \
-          --min-trimmed-len ~{min_trimmed_len} \
-          --pass 2 \
-          --counts-table ~{counts_table} \
-          --output-prefix ~{output_prefix} \
-          ~{discard_arg} \
-          ~{qual_tags_arg} \
-          ~{revcomp_arg} \
-          ~{poly_start_arg} \
-          ~{poly_window_arg} \
-          ~{poly_t_min_arg} \
-          ~{poly_a_min_arg} \
-          ~{poly_err_arg} \
-          ~{poly_logic_arg} \
-          ~{unmatched_fastq}
-        tail -n +2 "~{output_prefix}.pass2.readstats.txt" | tr '\t\n' '=;' > "~{output_prefix}.pass2.readstats.txt.oneline"
+        paste ~{write_lines(unmatched_groups)} ~{write_lines(unmatched_fastqs)} > files.tsv
+        awk -F'\t' '!seen[$1]++ {print $1}' files.tsv > groups.txt
+        run_group() {
+          local g=$1 cat_pid
+          # pass 2 opens its input by path (no stdin) and reads it once: a FIFO streams the group's lane files without a copy
+          local pg=()
+          if [[ "~{out_format}" == bam ]]; then
+            while IFS= read -r l; do [[ -n "$l" ]] && pg+=(--pg-pre "$l"); done < ~{write_lines(upstream_pg)}
+            pg+=(--pg-version "~{docker}")
+          fi
+          mkfifo "$g.unmatched_in.fastq.gz"
+          awk -F'\t' -v g="$g" '$1 == g {print $2}' files.tsv | xargs cat > "$g.unmatched_in.fastq.gz" & cat_pid=$!
+          bc_correct_split \
+            --fastq4 \
+            --whitelist ~{whitelist} \
+            --outdir . \
+            --threads 1 \
+            --bc ~{bc_range} \
+            --umi ~{umi_range} \
+            --trim ~{trim_len} \
+            --min-post ~{min_post} \
+            --min-trimmed-len ~{min_trimmed_len} \
+            --pass 2 \
+            --counts-table ~{counts_table} \
+            --output-prefix "$g" \
+            ~{discard_arg} \
+            ~{qual_tags_arg} \
+            ~{revcomp_arg} \
+            ~{poly_start_arg} \
+            ~{poly_window_arg} \
+            ~{poly_t_min_arg} \
+            ~{poly_a_min_arg} \
+            ~{poly_err_arg} \
+            ~{poly_logic_arg} \
+            ~{out_format_arg} \
+            "${pg[@]}" \
+            "$g.unmatched_in.fastq.gz"
+          wait "$cat_pid"
+          rm -f "$g.unmatched_in.fastq.gz"
+        }
+        export -f run_group
+        # xargs exits non-zero if any group failed
+        xargs -P ~{parallel} -I{} bash -c 'set -euo pipefail; run_group "$1"' _ {} < groups.txt
+        : > corrected.list; : > corrected_bkt.list; : > readstats.list; : > readstats_lines.txt
+        while read -r g; do
+          echo "$g.corrected.~{out_ext}" >> corrected.list
+          if [[ -e "$g.corrected.~{out_ext}.bkt" ]]; then echo "$g.corrected.~{out_ext}.bkt" >> corrected_bkt.list; fi
+          echo "$g.pass2.readstats.txt" >> readstats.list
+          { tail -n +2 "$g.pass2.readstats.txt" | tr '\t\n' '=;'; echo; } >> readstats_lines.txt
+        done < groups.txt
     >>>
 
     output {
-        File corrected_fastq = "~{corrected_fastq_path}"
-        Array[File] discarded_fastqs = glob("~{output_prefix}*.discarded*.fastq.gz")
-        File read_stats = "~{output_prefix}.pass2.readstats.txt"
-        String read_stats_line = read_string("~{output_prefix}.pass2.readstats.txt.oneline")
+        # one per group, in input group order
+        Array[File] corrected_fastqs = read_lines("corrected.list")
+        Array[File] corrected_bucket_index = read_lines("corrected_bkt.list") # bucket-ordered bam only
+        Array[File] read_stats = read_lines("readstats.list")
+        Array[String] read_stats_lines = read_lines("readstats_lines.txt")
+        Array[File] discarded_fastqs = glob("*.discarded*.~{out_ext}")
     }
 
     # cpu/memory intentionally omitted: GCP Batch has a known bug where specifying both
@@ -412,6 +403,8 @@ task Summarize_Read_Accounting {
             ("reads_into_bc_correct", lambda t, a, b: a["total_reads"]),
             ("exact_match_written", lambda t, a, b: a["matched_written"]),
             ("exact_match_too_short_dropped", lambda t, a, b: a["matched_too_short_dropped"]),
+            # too short, barcode not on the whitelist: dropped in pass 1 (0 with a bc_correct_split that predates the single length test)
+            ("unmatched_too_short_dropped", lambda t, a, b: a.get("unmatched_too_short_dropped", 0)),
             ("unmatched_to_pass2", lambda t, a, b: a["unmatched_written"]),
             ("rescued_by_correction", lambda t, a, b: b["corrected_written"]),
             ("corrected_too_short_dropped", lambda t, a, b: b["dropped_too_short"]),
@@ -419,6 +412,24 @@ task Summarize_Read_Accounting {
             ("out_of_range_dropped", lambda t, a, b: b["dropped_out_of_range"]),
             ("written_to_discarded", lambda t, a, b: b["written_to_discarded"]),
             ("total_kept", lambda t, a, b: a["matched_written"] + b["corrected_written"]),
+            # start-adapter rescue (0 when the run did not use it); these reads are part of the outcomes above, not extra
+            ("start_rescued_substitution", lambda t, a, b: t.get("rescued_substitution_reads", 0)),
+            ("start_rescued_indel", lambda t, a, b: t.get("rescued_indel_reads", 0)),
+            # The same outcomes counted for the rescued reads only (XR tag), by bc_correct_split itself at each decision point
+            # (0 when the run did not use the rescue or the tool predates these counters).
+            ("xr_exact_match_written", lambda t, a, b: a.get("matched_written_xr", 0)),
+            ("xr_exact_match_too_short_dropped", lambda t, a, b: a.get("matched_too_short_dropped_xr", 0)),
+            ("xr_unmatched_too_short_dropped", lambda t, a, b: a.get("unmatched_too_short_dropped_xr", 0)),
+            ("xr_unmatched_to_pass2", lambda t, a, b: a.get("unmatched_written_xr", 0)),
+            ("xr_rescued_by_correction", lambda t, a, b: b.get("corrected_written_xr", 0)),
+            ("xr_corrected_too_short_dropped", lambda t, a, b: b.get("dropped_too_short_xr", 0)),
+            ("xr_uncorrectable_dropped", lambda t, a, b: b.get("dropped_uncorrectable_xr", 0)),
+            ("xr_out_of_range_dropped", lambda t, a, b: b.get("dropped_out_of_range_xr", 0)),
+            ("xr_written_to_discarded", lambda t, a, b: b.get("written_to_discarded_xr", 0)),
+            ("xr_total_kept", lambda t, a, b: a.get("matched_written_xr", 0) + b.get("corrected_written_xr", 0)),
+            # every too-short drop, whatever the barcode status and whichever pass saw the read (the length test does not depend on the barcode)
+            ("too_short_dropped", lambda t, a, b: a["matched_too_short_dropped"] + a.get("unmatched_too_short_dropped", 0) + b["dropped_too_short"]),
+            ("xr_too_short_dropped", lambda t, a, b: a.get("matched_too_short_dropped_xr", 0) + a.get("unmatched_too_short_dropped_xr", 0) + b.get("dropped_too_short_xr", 0)),
         ]
         header = ["sample_name"] + [c for c, _ in cols]
 
@@ -436,12 +447,39 @@ task Summarize_Read_Accounting {
             for (c, _), v in zip(cols, totals):
                 frac = v / totals[0] if totals[0] else 0
                 out.write(f"{c}\t{v}\t{frac:.6f}\n")
+
+        # What the run would have looked like without the start-adapter rescue: every rescued read (counted at trimming) is back in
+        # trim_dropped_stage2 and out of the later outcomes (its fate there is the xr_* counters).
+        tot = {c: v for (c, _), v in zip(cols, totals)}
+        rescued = tot["start_rescued_substitution"] + tot["start_rescued_indel"]
+        no_rescue = [
+            ("raw_reads", tot["raw_reads"]),
+            ("trim_dropped_stage1", tot["trim_dropped_stage1"]),
+            ("trim_dropped_stage2", tot["trim_dropped_stage2"] + rescued),
+            ("reads_into_bc_correct", tot["reads_into_bc_correct"] - rescued),
+            ("exact_match_written", tot["exact_match_written"] - tot["xr_exact_match_written"]),
+            ("exact_match_too_short_dropped", tot["exact_match_too_short_dropped"] - tot["xr_exact_match_too_short_dropped"]),
+            ("unmatched_too_short_dropped", tot["unmatched_too_short_dropped"] - tot["xr_unmatched_too_short_dropped"]),
+            ("unmatched_to_pass2", tot["unmatched_to_pass2"] - tot["xr_unmatched_to_pass2"]),
+            ("rescued_by_correction", tot["rescued_by_correction"] - tot["xr_rescued_by_correction"]),
+            ("corrected_too_short_dropped", tot["corrected_too_short_dropped"] - tot["xr_corrected_too_short_dropped"]),
+            ("uncorrectable_dropped", tot["uncorrectable_dropped"] - tot["xr_uncorrectable_dropped"]),
+            ("out_of_range_dropped", tot["out_of_range_dropped"] - tot["xr_out_of_range_dropped"]),
+            ("written_to_discarded", tot["written_to_discarded"] - tot["xr_written_to_discarded"]),
+            ("total_kept", tot["total_kept"] - tot["xr_total_kept"]),
+            ("too_short_dropped", tot["too_short_dropped"] - tot["xr_too_short_dropped"]),
+        ]
+        with open("read_accounting_total_without_rescue.tsv", "w") as out:
+            out.write("metric\tcount\tfraction_of_raw_reads\n")
+            for c, v in no_rescue:
+                out.write(f"{c}\t{v}\t{(v / tot['raw_reads'] if tot['raw_reads'] else 0):.6f}\n")
         PY
     >>>
 
     output {
         File per_shard = "read_accounting_per_shard.tsv"
         File total = "read_accounting_total.tsv"
+        File total_without_rescue = "read_accounting_total_without_rescue.tsv"
     }
 
     runtime {
@@ -490,10 +528,9 @@ task Plot_Read_Accounting {
         trim_drop = tot["trim_dropped_stage1"] + tot["trim_dropped_stage2"]
         outcomes = [
             ("trimming: dropped (adapters / length)", trim_drop, LOST),
-            ("exact barcode: too short after trimming", tot["exact_match_too_short_dropped"], LOST),
+            ("too short after trimming (any barcode)", tot["too_short_dropped"], LOST),
             ("exact barcode: kept", tot["exact_match_written"], KEPT),
             ("corrected barcode: kept (rescued)", tot["rescued_by_correction"], KEPT),
-            ("corrected barcode: too short", tot["corrected_too_short_dropped"], LOST),
             ("barcode uncorrectable", tot["uncorrectable_dropped"], LOST),
             ("barcode out of range", tot["out_of_range_dropped"], LOST),
         ]
@@ -502,6 +539,7 @@ task Plot_Read_Accounting {
             outcomes.append(("UNACCOUNTED (check the stats files)", unaccounted, ODD))
         kept = tot["total_kept"]
         den = max(raw, 1)
+        resc_sub, resc_ind = tot.get("start_rescued_substitution", 0), tot.get("start_rescued_indel", 0)
         title = f"{label}: " if label else ""
 
         with PdfPages("read_accounting_plots.pdf") as pdf:
@@ -517,6 +555,9 @@ task Plot_Read_Accounting {
             ax.set_xlabel("% of raw reads")
             ax.set_title(f"{title}{100 * kept / den:.1f}% of {raw:,} raw reads kept ({len(rows)} shards)")
             ax.spines[["top", "right"]].set_visible(False)
+            if resc_sub + resc_ind > 0:
+                ax.text(0.99, 0.02, f"start-adapter rescue (included above): {resc_sub:,} substitution + {resc_ind:,} indel reads = {100 * (resc_sub + resc_ind) / den:.2f}% of raw reads",
+                        transform=ax.transAxes, ha="right", va="bottom", fontsize=8, color="#444444")
             fig.tight_layout()
             fig.savefig("read_accounting_summary.png", dpi=150)
             pdf.savefig(fig)
@@ -528,7 +569,7 @@ task Plot_Read_Accounting {
                 ("exact barcode: kept", col("exact_match_written"), KEPT),
                 ("corrected barcode: kept", col("rescued_by_correction"), "#7fcdbb"),
                 ("trimming: dropped", col("trim_dropped_stage1") + col("trim_dropped_stage2"), "#fdae61"),
-                ("too short after trimming", col("exact_match_too_short_dropped") + col("corrected_too_short_dropped"), "#d7191c"),
+                ("too short after trimming", col("too_short_dropped"), "#d7191c"),
                 ("uncorrectable / out of range", col("uncorrectable_dropped") + col("out_of_range_dropped"), "#7b3294"),
             ]
             kept_frac = col("total_kept") / d
@@ -596,7 +637,7 @@ workflow BC_Barcode_Extract_And_Correct_Array {
     }
 
     input {
-        Array[File] raw_fastqs
+        Array[File]+ raw_fastqs
         Array[String] sample_names
         File? whitelist
         Float min_post = 0.975
@@ -606,9 +647,36 @@ workflow BC_Barcode_Extract_And_Correct_Array {
         Boolean generate_discarded = false
         Boolean output_unmatched = false
 
+        # Rescue of reads that fail the start-adapter filter because of a few edits in the left (TSO/RT) or right (SLS) adapter
+        # (anchored, CB+UMI window must keep its exact length). Off by default; needs an image with stage2_rescue; validated on 5' and 3' 10x presets only.
+        Boolean rescue_start_adapter = false
+
         File? whitelist_override
 
         String docker
+
+        # Grouping (cuts the fixed per-task cost: VM start, image pull, localization): pass 1 runs shards_per_task raw shards
+        # per task as pass1_lanes parallel streams; pass 2 runs pass2_groups_per_task pass-1 groups per task. Outputs are per
+        # group (named after the group's first shard): fastq_pairs[g] = the group's matched lane files + its corrected file.
+        Int shards_per_task = 4
+        Int pass1_lanes = 2
+        Int pass2_groups_per_task = 8
+
+        # Format of the matched / corrected / discarded reads: fastq (gzip FASTQ, tags in the header comment; what minimap2 reads)
+        # or bam (unaligned BAM, BGZF, typed tags; smaller and cheaper to write and read, for the pre-alignment collapse step;
+        # needs an image whose bc_correct_split has --out-format). The outputs keep their names (fastq_pairs, matched_fastqs, ...) in both formats.
+        String out_format = "fastq"
+
+        # Orientation of the step-1 reads for libraries whose cDNA is the reverse complement of the sequenced read (3'): cdna
+        # (default) reverse complements them here, as minimap2 -uf needs when it reads this output; sequenced keeps them as
+        # sequenced for the pre-alignment collapse, which processes reads as sequenced and writes cDNA-oriented records itself.
+        # No effect on libraries read in cDNA orientation (5'). In bam output the choice is recorded in the header (@CO orient=).
+        String read_orientation = "cdna"
+
+        # bam only: > 0 writes bucket-ordered BAMs (bucket = FNV-1a 64 hash of the CB value mod buckets) with a .bkt index of each
+        # bucket's byte range and read count, so the pre-alignment collapse can read groups of buckets by range. Keep the same value
+        # for every run that may be collapsed together (a CB must land in the same bucket in all of them).
+        Int buckets = 0
 
         # Plots of the read accounting: needs python3 with numpy + matplotlib (the barcode image has neither).
         String plot_docker = "us-central1-docker.pkg.dev/methods-dev-lab/misc-utilities/bam_dedup_qc:0.1.0"
@@ -619,16 +687,13 @@ workflow BC_Barcode_Extract_And_Correct_Array {
     Int merge_chunk_size = 10
     Int merge_tree_capacity = merge_chunk_size * merge_chunk_size * merge_chunk_size * merge_chunk_size * merge_chunk_size
 
-    if (length(raw_fastqs) > merge_tree_capacity || length(raw_fastqs) < 1) {
-        call Assert_Input_Size as fail_on_bad_input_size {
-            input:
-                total_shards = length(raw_fastqs),
-                capacity = merge_tree_capacity,
-                docker = docker
-        }
-    }
+    # Fails the workflow (no task) when raw_fastqs is empty or longer than the merge tree can collapse; select_first of an unset optional is
+    # only evaluated in that branch. (Cromwell also rejects an empty raw_fastqs earlier because of the Array[File]+ type.)
+    File? no_file = None
+    Array[File] error_if_fastqs_exceed_merge_capacity = if (length(raw_fastqs) < 1 || length(raw_fastqs) > merge_tree_capacity) then [select_first([no_file])] else raw_fastqs
 
-    Array[Int] lane_indexes = range(length(raw_fastqs))
+    Int n_shards = length(error_if_fastqs_exceed_merge_capacity)
+    Int n_groups = (n_shards + shards_per_task - 1) / shards_per_task
 
     call Resolve_BC_Params_From_Config as resolved_config {
         input:
@@ -645,12 +710,27 @@ workflow BC_Barcode_Extract_And_Correct_Array {
     String effective_umi_range = resolved_config.resolved_umi_range
     Int effective_trim_len = resolved_config.resolved_trim_len
     Int effective_min_trimmed_len = resolved_config.resolved_min_trimmed_len
+    Boolean effective_revcomp_trimmed = resolved_config.resolved_revcomp_trimmed && read_orientation != "sequenced"
+    # programs upstream of pass 2, for the @PG lines of its bam output (pass 1 records its own chain)
+    Array[String] pass2_upstream_pg = [
+        "trim_split_nocap_extracttags.sh:trim_split_nocap_extracttags.sh --stdout-found " + (if rescue_start_adapter then "--rescue-start-adapter " else "") + "-t 1 -a " + effective_end_adapter + " -g " + effective_start_adapter + " -e " + effective_endedness,
+        "bc_correct_split_pass1:bc_correct_split --pass 1 (exact whitelist matches; the unmatched reads go to pass 2)"
+    ]
 
-    scatter (i in lane_indexes) {
+    scatter (g in range(n_groups)) {
+        scatter (k in range(shards_per_task)) {
+            Int shard_idx = g * shards_per_task + k
+            if (shard_idx < n_shards) {
+                File group_shard = error_if_fastqs_exceed_merge_capacity[shard_idx]
+            }
+        }
+        Int first_shard_idx = g * shards_per_task
+        String group_name = sample_names[first_shard_idx]
         call BC_Correct_Pass1 as pass1 {
             input:
-                input_fastq = raw_fastqs[i],
-                sample_name = sample_names[i],
+                input_fastqs = select_all(group_shard),
+                lanes = pass1_lanes,
+                sample_name = group_name,
                 whitelist = effective_whitelist,
                 bc_range = effective_bc_range,
                 umi_range = effective_umi_range,
@@ -661,13 +741,16 @@ workflow BC_Barcode_Extract_And_Correct_Array {
                 min_post = min_post,
                 min_trimmed_len = effective_min_trimmed_len,
                 qual_tags = qual_tags,
-                revcomp_trimmed = resolved_config.resolved_revcomp_trimmed,
+                out_format = out_format,
+                buckets = buckets,
+                revcomp_trimmed = effective_revcomp_trimmed,
                 poly_logic = resolved_config.resolved_poly_logic,
                 poly_start = resolved_config.resolved_poly_start,
                 poly_window = resolved_config.resolved_poly_window,
                 poly_t_min = resolved_config.resolved_poly_t_min,
                 poly_a_min = resolved_config.resolved_poly_a_min,
                 poly_err = resolved_config.resolved_poly_err,
+                rescue_start_adapter = rescue_start_adapter,
                 docker = docker
         }
     }
@@ -713,171 +796,194 @@ workflow BC_Barcode_Extract_And_Correct_Array {
     Array[File] round1_counts = r1_merge.merged_counts
 
     Int round2_total_chunks = length(round1_counts)
-    Int round2_num_chunks = (round2_total_chunks + merge_chunk_size - 1) / merge_chunk_size
-    Array[Int] round2_indexes = range(round2_num_chunks)
+    # round 2 only runs when the previous round left more than one file
+    if (round2_total_chunks > 1) {
+        Int round2_num_chunks = (round2_total_chunks + merge_chunk_size - 1) / merge_chunk_size
+        Array[Int] round2_indexes = range(round2_num_chunks)
 
-    scatter (r2_idx in round2_indexes) {
-        Int r2_file_idx_0 = r2_idx * merge_chunk_size + 0
-        Int r2_file_idx_1 = r2_idx * merge_chunk_size + 1
-        Int r2_file_idx_2 = r2_idx * merge_chunk_size + 2
-        Int r2_file_idx_3 = r2_idx * merge_chunk_size + 3
-        Int r2_file_idx_4 = r2_idx * merge_chunk_size + 4
-        Int r2_file_idx_5 = r2_idx * merge_chunk_size + 5
-        Int r2_file_idx_6 = r2_idx * merge_chunk_size + 6
-        Int r2_file_idx_7 = r2_idx * merge_chunk_size + 7
-        Int r2_file_idx_8 = r2_idx * merge_chunk_size + 8
-        Int r2_file_idx_9 = r2_idx * merge_chunk_size + 9
-        Array[File] r2_chunk = select_all([
-            if (r2_file_idx_0 < round2_total_chunks) then round1_counts[r2_file_idx_0] else None,
-            if (r2_file_idx_1 < round2_total_chunks) then round1_counts[r2_file_idx_1] else None,
-            if (r2_file_idx_2 < round2_total_chunks) then round1_counts[r2_file_idx_2] else None,
-            if (r2_file_idx_3 < round2_total_chunks) then round1_counts[r2_file_idx_3] else None,
-            if (r2_file_idx_4 < round2_total_chunks) then round1_counts[r2_file_idx_4] else None,
-            if (r2_file_idx_5 < round2_total_chunks) then round1_counts[r2_file_idx_5] else None,
-            if (r2_file_idx_6 < round2_total_chunks) then round1_counts[r2_file_idx_6] else None,
-            if (r2_file_idx_7 < round2_total_chunks) then round1_counts[r2_file_idx_7] else None,
-            if (r2_file_idx_8 < round2_total_chunks) then round1_counts[r2_file_idx_8] else None,
-            if (r2_file_idx_9 < round2_total_chunks) then round1_counts[r2_file_idx_9] else None
-        ])
+        scatter (r2_idx in round2_indexes) {
+            Int r2_file_idx_0 = r2_idx * merge_chunk_size + 0
+            Int r2_file_idx_1 = r2_idx * merge_chunk_size + 1
+            Int r2_file_idx_2 = r2_idx * merge_chunk_size + 2
+            Int r2_file_idx_3 = r2_idx * merge_chunk_size + 3
+            Int r2_file_idx_4 = r2_idx * merge_chunk_size + 4
+            Int r2_file_idx_5 = r2_idx * merge_chunk_size + 5
+            Int r2_file_idx_6 = r2_idx * merge_chunk_size + 6
+            Int r2_file_idx_7 = r2_idx * merge_chunk_size + 7
+            Int r2_file_idx_8 = r2_idx * merge_chunk_size + 8
+            Int r2_file_idx_9 = r2_idx * merge_chunk_size + 9
+            Array[File] r2_chunk = select_all([
+                if (r2_file_idx_0 < round2_total_chunks) then round1_counts[r2_file_idx_0] else None,
+                if (r2_file_idx_1 < round2_total_chunks) then round1_counts[r2_file_idx_1] else None,
+                if (r2_file_idx_2 < round2_total_chunks) then round1_counts[r2_file_idx_2] else None,
+                if (r2_file_idx_3 < round2_total_chunks) then round1_counts[r2_file_idx_3] else None,
+                if (r2_file_idx_4 < round2_total_chunks) then round1_counts[r2_file_idx_4] else None,
+                if (r2_file_idx_5 < round2_total_chunks) then round1_counts[r2_file_idx_5] else None,
+                if (r2_file_idx_6 < round2_total_chunks) then round1_counts[r2_file_idx_6] else None,
+                if (r2_file_idx_7 < round2_total_chunks) then round1_counts[r2_file_idx_7] else None,
+                if (r2_file_idx_8 < round2_total_chunks) then round1_counts[r2_file_idx_8] else None,
+                if (r2_file_idx_9 < round2_total_chunks) then round1_counts[r2_file_idx_9] else None
+            ])
 
-        call Merge_Whitelist_Counts as r2_merge {
-            input:
-                counts_tables = r2_chunk,
-                output_path = "merged.whitelist.counts.r2." + r2_idx + ".txt.gz",
-                gzip_output = true,
-                gzip_level = 1,
-                docker = docker
+            call Merge_Whitelist_Counts as r2_merge {
+                input:
+                    counts_tables = r2_chunk,
+                    output_path = "merged.whitelist.counts.r2." + r2_idx + ".txt.gz",
+                    gzip_output = true,
+                    gzip_level = 1,
+                    docker = docker
+            }
         }
-    }
 
-    Array[File] round2_counts = r2_merge.merged_counts
+    }
+    Array[File] round2_counts = select_first([r2_merge.merged_counts, round1_counts])
 
     Int round3_total_chunks = length(round2_counts)
-    Int round3_num_chunks = (round3_total_chunks + merge_chunk_size - 1) / merge_chunk_size
-    Array[Int] round3_indexes = range(round3_num_chunks)
+    # round 3 only runs when the previous round left more than one file
+    if (round3_total_chunks > 1) {
+        Int round3_num_chunks = (round3_total_chunks + merge_chunk_size - 1) / merge_chunk_size
+        Array[Int] round3_indexes = range(round3_num_chunks)
 
-    scatter (r3_idx in round3_indexes) {
-        Int r3_file_idx_0 = r3_idx * merge_chunk_size + 0
-        Int r3_file_idx_1 = r3_idx * merge_chunk_size + 1
-        Int r3_file_idx_2 = r3_idx * merge_chunk_size + 2
-        Int r3_file_idx_3 = r3_idx * merge_chunk_size + 3
-        Int r3_file_idx_4 = r3_idx * merge_chunk_size + 4
-        Int r3_file_idx_5 = r3_idx * merge_chunk_size + 5
-        Int r3_file_idx_6 = r3_idx * merge_chunk_size + 6
-        Int r3_file_idx_7 = r3_idx * merge_chunk_size + 7
-        Int r3_file_idx_8 = r3_idx * merge_chunk_size + 8
-        Int r3_file_idx_9 = r3_idx * merge_chunk_size + 9
-        Array[File] r3_chunk = select_all([
-            if (r3_file_idx_0 < round3_total_chunks) then round2_counts[r3_file_idx_0] else None,
-            if (r3_file_idx_1 < round3_total_chunks) then round2_counts[r3_file_idx_1] else None,
-            if (r3_file_idx_2 < round3_total_chunks) then round2_counts[r3_file_idx_2] else None,
-            if (r3_file_idx_3 < round3_total_chunks) then round2_counts[r3_file_idx_3] else None,
-            if (r3_file_idx_4 < round3_total_chunks) then round2_counts[r3_file_idx_4] else None,
-            if (r3_file_idx_5 < round3_total_chunks) then round2_counts[r3_file_idx_5] else None,
-            if (r3_file_idx_6 < round3_total_chunks) then round2_counts[r3_file_idx_6] else None,
-            if (r3_file_idx_7 < round3_total_chunks) then round2_counts[r3_file_idx_7] else None,
-            if (r3_file_idx_8 < round3_total_chunks) then round2_counts[r3_file_idx_8] else None,
-            if (r3_file_idx_9 < round3_total_chunks) then round2_counts[r3_file_idx_9] else None
-        ])
+        scatter (r3_idx in round3_indexes) {
+            Int r3_file_idx_0 = r3_idx * merge_chunk_size + 0
+            Int r3_file_idx_1 = r3_idx * merge_chunk_size + 1
+            Int r3_file_idx_2 = r3_idx * merge_chunk_size + 2
+            Int r3_file_idx_3 = r3_idx * merge_chunk_size + 3
+            Int r3_file_idx_4 = r3_idx * merge_chunk_size + 4
+            Int r3_file_idx_5 = r3_idx * merge_chunk_size + 5
+            Int r3_file_idx_6 = r3_idx * merge_chunk_size + 6
+            Int r3_file_idx_7 = r3_idx * merge_chunk_size + 7
+            Int r3_file_idx_8 = r3_idx * merge_chunk_size + 8
+            Int r3_file_idx_9 = r3_idx * merge_chunk_size + 9
+            Array[File] r3_chunk = select_all([
+                if (r3_file_idx_0 < round3_total_chunks) then round2_counts[r3_file_idx_0] else None,
+                if (r3_file_idx_1 < round3_total_chunks) then round2_counts[r3_file_idx_1] else None,
+                if (r3_file_idx_2 < round3_total_chunks) then round2_counts[r3_file_idx_2] else None,
+                if (r3_file_idx_3 < round3_total_chunks) then round2_counts[r3_file_idx_3] else None,
+                if (r3_file_idx_4 < round3_total_chunks) then round2_counts[r3_file_idx_4] else None,
+                if (r3_file_idx_5 < round3_total_chunks) then round2_counts[r3_file_idx_5] else None,
+                if (r3_file_idx_6 < round3_total_chunks) then round2_counts[r3_file_idx_6] else None,
+                if (r3_file_idx_7 < round3_total_chunks) then round2_counts[r3_file_idx_7] else None,
+                if (r3_file_idx_8 < round3_total_chunks) then round2_counts[r3_file_idx_8] else None,
+                if (r3_file_idx_9 < round3_total_chunks) then round2_counts[r3_file_idx_9] else None
+            ])
 
-        call Merge_Whitelist_Counts as r3_merge {
-            input:
-                counts_tables = r3_chunk,
-                output_path = "merged.whitelist.counts.r3." + r3_idx + ".txt.gz",
-                gzip_output = true,
-                gzip_level = 1,
-                docker = docker
+            call Merge_Whitelist_Counts as r3_merge {
+                input:
+                    counts_tables = r3_chunk,
+                    output_path = "merged.whitelist.counts.r3." + r3_idx + ".txt.gz",
+                    gzip_output = true,
+                    gzip_level = 1,
+                    docker = docker
+            }
         }
-    }
 
-    Array[File] round3_counts = r3_merge.merged_counts
+    }
+    Array[File] round3_counts = select_first([r3_merge.merged_counts, round2_counts])
 
     Int round4_total_chunks = length(round3_counts)
-    Int round4_num_chunks = (round4_total_chunks + merge_chunk_size - 1) / merge_chunk_size
-    Array[Int] round4_indexes = range(round4_num_chunks)
+    # round 4 only runs when the previous round left more than one file
+    if (round4_total_chunks > 1) {
+        Int round4_num_chunks = (round4_total_chunks + merge_chunk_size - 1) / merge_chunk_size
+        Array[Int] round4_indexes = range(round4_num_chunks)
 
-    scatter (r4_idx in round4_indexes) {
-        Int r4_file_idx_0 = r4_idx * merge_chunk_size + 0
-        Int r4_file_idx_1 = r4_idx * merge_chunk_size + 1
-        Int r4_file_idx_2 = r4_idx * merge_chunk_size + 2
-        Int r4_file_idx_3 = r4_idx * merge_chunk_size + 3
-        Int r4_file_idx_4 = r4_idx * merge_chunk_size + 4
-        Int r4_file_idx_5 = r4_idx * merge_chunk_size + 5
-        Int r4_file_idx_6 = r4_idx * merge_chunk_size + 6
-        Int r4_file_idx_7 = r4_idx * merge_chunk_size + 7
-        Int r4_file_idx_8 = r4_idx * merge_chunk_size + 8
-        Int r4_file_idx_9 = r4_idx * merge_chunk_size + 9
-        Array[File] r4_chunk = select_all([
-            if (r4_file_idx_0 < round4_total_chunks) then round3_counts[r4_file_idx_0] else None,
-            if (r4_file_idx_1 < round4_total_chunks) then round3_counts[r4_file_idx_1] else None,
-            if (r4_file_idx_2 < round4_total_chunks) then round3_counts[r4_file_idx_2] else None,
-            if (r4_file_idx_3 < round4_total_chunks) then round3_counts[r4_file_idx_3] else None,
-            if (r4_file_idx_4 < round4_total_chunks) then round3_counts[r4_file_idx_4] else None,
-            if (r4_file_idx_5 < round4_total_chunks) then round3_counts[r4_file_idx_5] else None,
-            if (r4_file_idx_6 < round4_total_chunks) then round3_counts[r4_file_idx_6] else None,
-            if (r4_file_idx_7 < round4_total_chunks) then round3_counts[r4_file_idx_7] else None,
-            if (r4_file_idx_8 < round4_total_chunks) then round3_counts[r4_file_idx_8] else None,
-            if (r4_file_idx_9 < round4_total_chunks) then round3_counts[r4_file_idx_9] else None
-        ])
+        scatter (r4_idx in round4_indexes) {
+            Int r4_file_idx_0 = r4_idx * merge_chunk_size + 0
+            Int r4_file_idx_1 = r4_idx * merge_chunk_size + 1
+            Int r4_file_idx_2 = r4_idx * merge_chunk_size + 2
+            Int r4_file_idx_3 = r4_idx * merge_chunk_size + 3
+            Int r4_file_idx_4 = r4_idx * merge_chunk_size + 4
+            Int r4_file_idx_5 = r4_idx * merge_chunk_size + 5
+            Int r4_file_idx_6 = r4_idx * merge_chunk_size + 6
+            Int r4_file_idx_7 = r4_idx * merge_chunk_size + 7
+            Int r4_file_idx_8 = r4_idx * merge_chunk_size + 8
+            Int r4_file_idx_9 = r4_idx * merge_chunk_size + 9
+            Array[File] r4_chunk = select_all([
+                if (r4_file_idx_0 < round4_total_chunks) then round3_counts[r4_file_idx_0] else None,
+                if (r4_file_idx_1 < round4_total_chunks) then round3_counts[r4_file_idx_1] else None,
+                if (r4_file_idx_2 < round4_total_chunks) then round3_counts[r4_file_idx_2] else None,
+                if (r4_file_idx_3 < round4_total_chunks) then round3_counts[r4_file_idx_3] else None,
+                if (r4_file_idx_4 < round4_total_chunks) then round3_counts[r4_file_idx_4] else None,
+                if (r4_file_idx_5 < round4_total_chunks) then round3_counts[r4_file_idx_5] else None,
+                if (r4_file_idx_6 < round4_total_chunks) then round3_counts[r4_file_idx_6] else None,
+                if (r4_file_idx_7 < round4_total_chunks) then round3_counts[r4_file_idx_7] else None,
+                if (r4_file_idx_8 < round4_total_chunks) then round3_counts[r4_file_idx_8] else None,
+                if (r4_file_idx_9 < round4_total_chunks) then round3_counts[r4_file_idx_9] else None
+            ])
 
-        call Merge_Whitelist_Counts as r4_merge {
-            input:
-                counts_tables = r4_chunk,
-                output_path = "merged.whitelist.counts.r4." + r4_idx + ".txt.gz",
-                gzip_output = true,
-                gzip_level = 1,
-                docker = docker
+            call Merge_Whitelist_Counts as r4_merge {
+                input:
+                    counts_tables = r4_chunk,
+                    output_path = "merged.whitelist.counts.r4." + r4_idx + ".txt.gz",
+                    gzip_output = true,
+                    gzip_level = 1,
+                    docker = docker
+            }
         }
-    }
 
-    Array[File] round4_counts = r4_merge.merged_counts
+    }
+    Array[File] round4_counts = select_first([r4_merge.merged_counts, round3_counts])
 
     Int round5_total_chunks = length(round4_counts)
-    Int round5_num_chunks = (round5_total_chunks + merge_chunk_size - 1) / merge_chunk_size
-    Array[Int] round5_indexes = range(round5_num_chunks)
+    # round 5 only runs when the previous round left more than one file
+    if (round5_total_chunks > 1) {
+        Int round5_num_chunks = (round5_total_chunks + merge_chunk_size - 1) / merge_chunk_size
+        Array[Int] round5_indexes = range(round5_num_chunks)
 
-    scatter (r5_idx in round5_indexes) {
-        Int r5_file_idx_0 = r5_idx * merge_chunk_size + 0
-        Int r5_file_idx_1 = r5_idx * merge_chunk_size + 1
-        Int r5_file_idx_2 = r5_idx * merge_chunk_size + 2
-        Int r5_file_idx_3 = r5_idx * merge_chunk_size + 3
-        Int r5_file_idx_4 = r5_idx * merge_chunk_size + 4
-        Int r5_file_idx_5 = r5_idx * merge_chunk_size + 5
-        Int r5_file_idx_6 = r5_idx * merge_chunk_size + 6
-        Int r5_file_idx_7 = r5_idx * merge_chunk_size + 7
-        Int r5_file_idx_8 = r5_idx * merge_chunk_size + 8
-        Int r5_file_idx_9 = r5_idx * merge_chunk_size + 9
-        Array[File] r5_chunk = select_all([
-            if (r5_file_idx_0 < round5_total_chunks) then round4_counts[r5_file_idx_0] else None,
-            if (r5_file_idx_1 < round5_total_chunks) then round4_counts[r5_file_idx_1] else None,
-            if (r5_file_idx_2 < round5_total_chunks) then round4_counts[r5_file_idx_2] else None,
-            if (r5_file_idx_3 < round5_total_chunks) then round4_counts[r5_file_idx_3] else None,
-            if (r5_file_idx_4 < round5_total_chunks) then round4_counts[r5_file_idx_4] else None,
-            if (r5_file_idx_5 < round5_total_chunks) then round4_counts[r5_file_idx_5] else None,
-            if (r5_file_idx_6 < round5_total_chunks) then round4_counts[r5_file_idx_6] else None,
-            if (r5_file_idx_7 < round5_total_chunks) then round4_counts[r5_file_idx_7] else None,
-            if (r5_file_idx_8 < round5_total_chunks) then round4_counts[r5_file_idx_8] else None,
-            if (r5_file_idx_9 < round5_total_chunks) then round4_counts[r5_file_idx_9] else None
-        ])
+        scatter (r5_idx in round5_indexes) {
+            Int r5_file_idx_0 = r5_idx * merge_chunk_size + 0
+            Int r5_file_idx_1 = r5_idx * merge_chunk_size + 1
+            Int r5_file_idx_2 = r5_idx * merge_chunk_size + 2
+            Int r5_file_idx_3 = r5_idx * merge_chunk_size + 3
+            Int r5_file_idx_4 = r5_idx * merge_chunk_size + 4
+            Int r5_file_idx_5 = r5_idx * merge_chunk_size + 5
+            Int r5_file_idx_6 = r5_idx * merge_chunk_size + 6
+            Int r5_file_idx_7 = r5_idx * merge_chunk_size + 7
+            Int r5_file_idx_8 = r5_idx * merge_chunk_size + 8
+            Int r5_file_idx_9 = r5_idx * merge_chunk_size + 9
+            Array[File] r5_chunk = select_all([
+                if (r5_file_idx_0 < round5_total_chunks) then round4_counts[r5_file_idx_0] else None,
+                if (r5_file_idx_1 < round5_total_chunks) then round4_counts[r5_file_idx_1] else None,
+                if (r5_file_idx_2 < round5_total_chunks) then round4_counts[r5_file_idx_2] else None,
+                if (r5_file_idx_3 < round5_total_chunks) then round4_counts[r5_file_idx_3] else None,
+                if (r5_file_idx_4 < round5_total_chunks) then round4_counts[r5_file_idx_4] else None,
+                if (r5_file_idx_5 < round5_total_chunks) then round4_counts[r5_file_idx_5] else None,
+                if (r5_file_idx_6 < round5_total_chunks) then round4_counts[r5_file_idx_6] else None,
+                if (r5_file_idx_7 < round5_total_chunks) then round4_counts[r5_file_idx_7] else None,
+                if (r5_file_idx_8 < round5_total_chunks) then round4_counts[r5_file_idx_8] else None,
+                if (r5_file_idx_9 < round5_total_chunks) then round4_counts[r5_file_idx_9] else None
+            ])
 
-        call Merge_Whitelist_Counts as r5_merge {
-            input:
-                counts_tables = r5_chunk,
-                output_path = "merged.whitelist.counts.r5." + r5_idx + ".txt.gz",
-                gzip_output = true,
-                gzip_level = 1,
-                docker = docker
+            call Merge_Whitelist_Counts as r5_merge {
+                input:
+                    counts_tables = r5_chunk,
+                    output_path = "merged.whitelist.counts.r5." + r5_idx + ".txt.gz",
+                    gzip_output = true,
+                    gzip_level = 1,
+                    docker = docker
+            }
         }
     }
+    Array[File] round5_counts = select_first([r5_merge.merged_counts, round4_counts])
 
-    File merged_counts_output = r5_merge.merged_counts[0]
+    File merged_counts_output = round5_counts[0]
 
-    scatter (i in lane_indexes) {
+    Int n_pass2_tasks = (n_groups + pass2_groups_per_task - 1) / pass2_groups_per_task
+    scatter (j in range(n_pass2_tasks)) {
+        scatter (k in range(pass2_groups_per_task)) {
+            Int group_idx = j * pass2_groups_per_task + k
+            if (group_idx < n_groups) {
+                Array[File] p2_group_files = pass1.unmatched_fastqs[group_idx]
+                scatter (f in pass1.unmatched_fastqs[group_idx]) {
+                    String p2_file_group = group_name[group_idx]
+                }
+            }
+        }
         call BC_Correct_Pass2 as pass2 {
             input:
-                unmatched_fastq = pass1.unmatched_fastq[i],
+                unmatched_fastqs = flatten(select_all(p2_group_files)),
+                unmatched_groups = flatten(select_all(p2_file_group)),
                 counts_table = merged_counts_output,
-                sample_name = sample_names[i],
                 whitelist = effective_whitelist,
                 bc_range = effective_bc_range,
                 umi_range = effective_umi_range,
@@ -885,8 +991,11 @@ workflow BC_Barcode_Extract_And_Correct_Array {
                 min_post = min_post,
                 min_trimmed_len = effective_min_trimmed_len,
                 qual_tags = qual_tags,
-                revcomp_trimmed = resolved_config.resolved_revcomp_trimmed,
+                out_format = out_format,
+                buckets = buckets,
+                revcomp_trimmed = effective_revcomp_trimmed,
                 generate_discarded = generate_discarded,
+                upstream_pg = pass2_upstream_pg,
                 poly_logic = resolved_config.resolved_poly_logic,
                 poly_start = resolved_config.resolved_poly_start,
                 poly_window = resolved_config.resolved_poly_window,
@@ -897,12 +1006,22 @@ workflow BC_Barcode_Extract_And_Correct_Array {
         }
     }
 
+    # per group, group order (pass 2 keeps the group order within and across its tasks)
+    Array[File] corrected_per_group = flatten(pass2.corrected_fastqs)
+    Array[File] corrected_bkt_flat = flatten(pass2.corrected_bucket_index)
+    Boolean bucketed = out_format == "bam" && buckets > 0
+    scatter (g in range(n_groups)) {
+        Array[File] group_fastqs = flatten([pass1.matched_fastqs[g], [corrected_per_group[g]]])
+        File? corrected_bkt = if (bucketed) then corrected_bkt_flat[g] else no_file # only the taken branch is evaluated
+        Array[File] group_bucket_index = flatten([pass1.matched_bucket_index[g], select_all([corrected_bkt])])
+    }
+
     call Summarize_Read_Accounting as read_accounting {
         input:
-            sample_names = sample_names,
+            sample_names = group_name,
             trim_stats = pass1.trim_stats_line,
             pass1_read_stats = pass1.read_stats_line,
-            pass2_read_stats = pass2.read_stats_line,
+            pass2_read_stats = flatten(pass2.read_stats_lines),
             docker = docker
     }
 
@@ -915,20 +1034,26 @@ workflow BC_Barcode_Extract_And_Correct_Array {
     }
 
     output {
-        Array[Array[File]] fastq_pairs = transpose([pass1.matched_fastq, pass2.corrected_fastq])
+        # per group (shards_per_task raw shards): the group's matched lane files + its corrected file; group_names names them
+        # (the first shard's sample name). The alignment step takes fastq_pairs with group_names as its sample names.
+        Array[Array[File]] fastq_pairs = group_fastqs
+        Array[String] group_names = group_name
+        # bucket-ordered bam: the .bkt index of each fastq_pairs file (same nesting and order); empty otherwise
+        Array[Array[File]] bucket_indexes = group_bucket_index
         # Optional compatibility:
-        Array[File] matched_fastqs = pass1.matched_fastq
-        Array[File] corrected_fastqs = pass2.corrected_fastq
+        Array[File] matched_fastqs = flatten(pass1.matched_fastqs)
+        Array[File] corrected_fastqs = corrected_per_group
         Array[File] discarded_fastqs = if generate_discarded then flatten(pass2.discarded_fastqs) else []
-        Array[File] unmatched_fastqs = if output_unmatched then pass1.unmatched_fastq else []
+        Array[File] unmatched_fastqs = if output_unmatched then flatten(pass1.unmatched_fastqs) else []
         File merged_counts_table = merged_counts_output
         File read_accounting_per_shard = read_accounting.per_shard
         File read_accounting_total = read_accounting.total
+        File read_accounting_total_without_rescue = read_accounting.total_without_rescue
         File read_accounting_plots_pdf = plot_accounting.pdf
         File read_accounting_summary_png = plot_accounting.summary_png
-        # The per-shard stats files the accounting is built from (same order as raw_fastqs).
+        # The per-group stats files the accounting is built from (group order).
         Array[File] trim_stats = pass1.trim_stats
         Array[File] pass1_read_stats = pass1.read_stats
-        Array[File] pass2_read_stats = pass2.read_stats
+        Array[File] pass2_read_stats = flatten(pass2.read_stats)
     }
 }
