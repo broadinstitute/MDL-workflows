@@ -123,7 +123,7 @@ workflows:
 
   - name: PartitionSCbamByID
     subclass: WDL
-    primaryDescriptorPath: /misc_tools/partitioning_bam_by_id/partitioning_bam_by_id.wdl
+    primaryDescriptorPath: /misc_tools/partitioning_bam_by_id/partition_bam_by_id.wdl
     authors:
       - name: akhorgad
       
