@@ -2,7 +2,6 @@ version 1.0
 
 ## WDL wrapper for counting read lengths from BAM/CRAM files
 ## This workflow processes mapped reads only using parallel per-contig processing
-## Author: cgeorges@broadinstitute.org (original script)
 
 workflow CountReadLengths {
     input {
