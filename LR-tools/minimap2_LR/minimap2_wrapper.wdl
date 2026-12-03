@@ -7,6 +7,8 @@ task Minimap2Task {
         String inputExtension
         File ?juncBED
         File referenceGenome
+        File ?vcoordTable
+        File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
         String ?customArguments
@@ -21,9 +23,9 @@ task Minimap2Task {
         Int memoryGB = 59
         Int diskSizeGB
         Int preemptible_tries
+        # needs minimap2 with the virtual-coordinate patch and liftmini on the PATH
+        String docker = "us-central1-docker.pkg.dev/methods-dev-lab/minimap2/minimap2:latest"
     }
-
-    String docker = "us-central1-docker.pkg.dev/methods-dev-lab/minimap2/minimap2:latest"
 
     # C3D only ships fixed vCPU tiers (4/8/16/30/60/90/180/360). Round the requested cpu up to
     # the smallest tier that covers it, and separately round memoryGB up to the smallest tier
@@ -72,9 +74,16 @@ task Minimap2Task {
     String custom_args = select_first([customArguments, ""])
     String sorted_bam_name = "~{sampleName}.aligned.sorted.bam"
     String sorted_bam_index_name = "~{sampleName}.aligned.sorted.bam.bai"
+    # Compact-contig references (IG/TR loci masked in the genome and kept as *_mini contigs): vcoordTable maps contig
+    # intervals to genome coordinates. The patched minimap2 reads it from MM_VCOORD (chaining uses genome distances;
+    # without it the patched binary behaves as stock minimap2), and liftmini rewrites *_mini alignments to genome
+    # coordinates before sorting. liftmini always runs: without a table it passes the SAM through unchanged and fails
+    # if the reference has *_mini contigs.
 
     command <<<
         set -euo pipefail
+        # vcoordTable: check that the reference has its contigs (names, lengths) before aligning
+        ~{if defined(vcoordTable) then "liftmini -c " + referenceGenome + " " + vcoordTable + "\n        export MM_VCOORD=" + vcoordTable else ""}
 
         minimap2_preset=""
 
@@ -86,6 +95,8 @@ task Minimap2Task {
             minimap2_preset="map-hifi"
         elif [ "~{readType}" == "SplicedLongReads" ]; then
             minimap2_preset="splice"
+        elif [ "~{readType}" == "SplicedHQ" ]; then
+            minimap2_preset="splice:hq" # no strand option: give -uf / -ub in customArguments
         elif [ "~{readType}" == "ONTDirectRNA" ]; then
             minimap2_preset="splice -uf -k14"
         elif [ "~{readType}" == "PacBioIsoSeq" ]; then
@@ -110,13 +121,16 @@ task Minimap2Task {
         if [[ "~{inputExtension}" == "bam" ]]; then
             samtools fastq ~{extract_tags} ~{inputFile} \
                 | minimap2 ~{extra_arg2} ~{extra_arg3} -ax ${minimap2_preset} ~{custom_args} ~{if defined(juncBED) then "--junc-bed " + juncBED else ""} ~{extra_arg} -t ~{effective_cpu} ~{referenceGenome} - \
+                | liftmini ~{if defined(headerLines) then "-H " + headerLines else ""} ~{vcoordTable} \
                 | samtools sort "${sort_args[@]}" -o "$sort_out" -
         elif [[ "~{inputExtension}" == "fastq.zst" ]]; then
             zstd -d -c ~{inputFile} \
                 | minimap2 ~{extra_arg2} ~{extra_arg3} -ax ${minimap2_preset} ~{custom_args} ~{if defined(juncBED) then "--junc-bed " + juncBED else ""} ~{extra_arg} -t ~{effective_cpu} ~{referenceGenome} - \
+                | liftmini ~{if defined(headerLines) then "-H " + headerLines else ""} ~{vcoordTable} \
                 | samtools sort "${sort_args[@]}" -o "$sort_out" -
         elif [[ "~{inputExtension}" == "fastq.gz" ]] || [[ "~{inputExtension}" == "fastq" ]]; then
             minimap2 ~{extra_arg2} ~{extra_arg3} -ax ${minimap2_preset} ~{custom_args} ~{if defined(juncBED) then "--junc-bed " + juncBED else ""} ~{extra_arg} -t ~{effective_cpu} ~{referenceGenome} ~{inputFile} \
+                | liftmini ~{if defined(headerLines) then "-H " + headerLines else ""} ~{vcoordTable} \
                 | samtools sort "${sort_args[@]}" -o "$sort_out" -
         else
             echo "Unsupported inputExtension: ~{inputExtension}"
@@ -151,6 +165,8 @@ workflow Minimap2_wrapper {
         File inputReads
         File referenceGenome
         File ?juncBED
+        File ?vcoordTable
+        File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
         String ?customArguments
@@ -165,6 +181,7 @@ workflow Minimap2_wrapper {
         Int memoryGB = 59
         Int ?diskSizeGB
         Int preemptible_tries = 3
+        String docker = "us-central1-docker.pkg.dev/methods-dev-lab/minimap2/minimap2:latest"
     }
 
     String file_name = basename(inputReads)
@@ -203,6 +220,8 @@ workflow Minimap2_wrapper {
             inputExtension = inputExtension,
             juncBED = juncBED,
             referenceGenome = referenceGenome,
+            vcoordTable = vcoordTable,
+            headerLines = headerLines,
             sampleName = sampleName,
             readType = readType,
             customArguments = customArguments,
@@ -216,7 +235,8 @@ workflow Minimap2_wrapper {
             sortThreads = sortThreads,
             sortMemory = sortMemory,
             memoryGB = memoryGB,
-            preemptible_tries = preemptible_tries
+            preemptible_tries = preemptible_tries,
+            docker = docker
     }
 
     output {
