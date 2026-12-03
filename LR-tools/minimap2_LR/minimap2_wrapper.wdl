@@ -96,7 +96,7 @@ task Minimap2Task {
         elif [ "~{readType}" == "SplicedLongReads" ]; then
             minimap2_preset="splice"
         elif [ "~{readType}" == "SplicedHQ" ]; then
-            minimap2_preset="splice:hq" # no strand option: give -uf / -ub in customArguments
+            minimap2_preset="splice:hq -ub" # SBX and PacBio single-cell records
         elif [ "~{readType}" == "ONTDirectRNA" ]; then
             minimap2_preset="splice -uf -k14"
         elif [ "~{readType}" == "PacBioIsoSeq" ]; then
