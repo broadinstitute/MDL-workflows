@@ -7,6 +7,8 @@ version 1.0
 # reads its byte range of every BAM straight from GCS (no localization) and writes cDNA-oriented consensus records (FASTQ, BGZF)
 # for the alignment step. Optionally the first shard is first run as a calibration that measures the error profile on its own
 # families and writes the tie tables every shard then uses.
+# Each shard is cut again into batches of whole buckets (batch_reads); collapse loads, collapses and frees one batch at a time, so
+# its memory follows the largest batch (~3 GB at 4 M reads), not the shard, and the shard size only sets the task length.
 
 workflow PreAlignmentCollapse {
     input {
@@ -16,13 +18,13 @@ workflow PreAlignmentCollapse {
         String sample_name
         String priming                       # 5p | 3p (library); reads are processed as sequenced, records are written in cDNA orientation
 
-        Int target_reads_per_shard = 90000000 # ~0.55 GB of collapse memory per million reads: 90 M fits a 64 GB machine
+        Int target_reads_per_shard = 60000000 # task length: ~2.7 CPU-min per M reads (5p), ~21 min on c3d-highcpu-8
+        Int batch_reads = 4000000            # reads loaded at once (~0.55 GB per M; a bucket larger than this is its own batch); 0 = whole shard
         Boolean calibrate = true             # tie tables from the first shard's families (else the tables compiled into collapse)
         Int ref_end_tol = 2
         String extra_collapse_args = ""
 
-        String machine_type = "c3d-standard-16"
-        Int threads = 16
+        String machine_type = "c3d-highcpu-8" # 16 GB; fallback c3d-highcpu-16 (threads follow the machine's vCPUs)
         Int preemptible = 3
         String docker
     }
@@ -35,6 +37,7 @@ workflow PreAlignmentCollapse {
             bams = bams,
             bucket_indexes = bucket_indexes,
             target_reads = target_reads_per_shard,
+            batch_reads = batch_reads,
             docker = docker
     }
 
@@ -49,7 +52,6 @@ workflow PreAlignmentCollapse {
                 ref_end_tol = ref_end_tol,
                 extra_args = extra_collapse_args,
                 machine_type = machine_type,
-                threads = threads,
                 preemptible = preemptible,
                 docker = docker
         }
@@ -66,7 +68,6 @@ workflow PreAlignmentCollapse {
                 ref_end_tol = ref_end_tol,
                 extra_args = extra_collapse_args,
                 machine_type = machine_type,
-                threads = threads,
                 preemptible = preemptible,
                 docker = docker
         }
@@ -88,6 +89,7 @@ task Plan_Shards {
         Array[File] bams           # not localized: only their paths go into the manifests
         Array[File] bucket_indexes # small, localized
         Int target_reads
+        Int batch_reads
         String docker
     }
 
@@ -98,7 +100,7 @@ task Plan_Shards {
     command <<<
         set -euo pipefail
         paste ~{write_lines(bams)} ~{write_lines(bucket_indexes)} > files.tsv
-        plan_buckets.py --files files.tsv --target-reads ~{target_reads} --prefix shard_
+        plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads ~{batch_reads} --prefix shard_
         ls shard_[0-9][0-9][0-9][0-9].tsv > manifests.list
     >>>
 
@@ -127,7 +129,6 @@ task Collapse_Shard {
         Int ref_end_tol
         String extra_args
         String machine_type
-        Int threads
         Int preemptible
         String docker
     }
@@ -145,11 +146,11 @@ task Collapse_Shard {
             | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
         fi
         if [[ "~{write_tie_tables}" == true ]]; then
-          collapse -p ~{priming} -t ~{threads} --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
+          collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
             --write-tie-tables ~{out_name}.tie_tables.txt --profile-out ~{out_name}.profile.tsv -o /dev/null 2> ~{out_name}.log
           : > ~{out_name}.fastq.gz
         else
-          collapse -p ~{priming} -t ~{threads} --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
+          collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
             ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else ""} --header-out ~{out_name}.header.sam \
             -o ~{out_name}.fastq.gz 2> ~{out_name}.log
         fi
