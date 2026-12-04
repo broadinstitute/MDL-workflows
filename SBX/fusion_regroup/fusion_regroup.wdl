@@ -5,7 +5,7 @@ version 1.0
 # Per CUDLL shard: CUDLL's fusion UMI table lists the chimeric molecules of the final BAM (SA, DC > DS) with their pass-1 UMIs;
 # collapse --regroup collapses only those reads of the shard's input BAM, each under its molecule's UB, and splits off chimeric
 # reads that the molecule's other reads contradict (likely template-switch / RT-PCR chimeras): dropped, or with keep_split written
-# as their own records tagged ZS:i:1. Records carry CB / UB in the FASTQ header (CTAT-LR-fusion names them
+# as their own records named CB_UB_N-split (tag ZS:i:1). Records carry CB / UB in the FASTQ header (CTAT-LR-fusion names them
 # CB^UMI^record) and ZJ (chimeric members, junction, members reaching past it).
 # CTAT-LR-fusion: transcripts = fusion_records_fastq; num_total_reads = CUDLL_total_reads (molecules), not the raw read count.
 workflow CUDLL_FusionRegroup {
@@ -18,7 +18,7 @@ workflow CUDLL_FusionRegroup {
         Boolean keep_split = false     # write split-off chimeric members as records (ZS:i:1) instead of dropping them
         String extra_args = ""         # other collapse options
         String? machine_type           # default per shard: c3d-standard-8 (32 GB), or c3d-highmem-8 (64 GB) when the table predicts > 24 GB
-        String docker_image            # precollapse >= 0.3.3 (--keep-split; split-off members dropped by default)
+        String docker_image            # precollapse >= 0.3.4 (--keep-split: records named CB_UB_N-split, ZS:i:1; dropped by default)
     }
 
     scatter (i in range(length(input_bams))) {
