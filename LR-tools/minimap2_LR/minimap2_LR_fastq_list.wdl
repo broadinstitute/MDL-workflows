@@ -7,6 +7,10 @@ task Minimap2MultiFastqTask {
         File referenceGenome
         File ?juncBED
         File ?vcoordTable # *_mini contig -> genome intervals of a compact-contig reference (needs an image with the vcoord patch + liftmini)
+        # With a compact-contig (masked + *_mini) reference, add -f <the stock genome's mid_occ> to customArguments (GRCh38-2024-A,
+        # splice index k15 w5: -f 765): minimap2's default -f 0.0002 is a fraction turned into a minimizer occurrence cutoff from the
+        # loaded index, and the masked + mini index gives a different cutoff, changing repeat filtering genome-wide; the integer
+        # keeps the stock genome's cutoff (value: 'mid_occ' line of a stock-genome run's log).
         File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType
@@ -146,6 +150,10 @@ workflow Minimap2_LR_fastq_list {
         File referenceGenome
         File ?juncBED
         File ?vcoordTable # *_mini contig -> genome intervals of a compact-contig reference (needs an image with the vcoord patch + liftmini)
+        # With a compact-contig (masked + *_mini) reference, add -f <the stock genome's mid_occ> to customArguments (GRCh38-2024-A,
+        # splice index k15 w5: -f 765): minimap2's default -f 0.0002 is a fraction turned into a minimizer occurrence cutoff from the
+        # loaded index, and the masked + mini index gives a different cutoff, changing repeat filtering genome-wide; the integer
+        # keeps the stock genome's cutoff (value: 'mid_occ' line of a stock-genome run's log).
         File ?headerLines # SAM header lines to add (e.g. collapse --header-out: @CO priming= / output_orient=)
         String sampleName
         String readType

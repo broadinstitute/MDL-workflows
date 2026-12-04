@@ -14,6 +14,10 @@ workflow Minimap2_LR_fastq_list_from_set {
         File referenceGenome
         File ?juncBED
         File ?vcoordTable # compact-contig reference only (needs minimap2_docker with the vcoord patch + liftmini)
+        # With a compact-contig (masked + *_mini) reference, add -f <the stock genome's mid_occ> to customArguments (GRCh38-2024-A,
+        # splice index k15 w5: -f 765): minimap2's default -f 0.0002 is a fraction turned into a minimizer occurrence cutoff from the
+        # loaded index, and the masked + mini index gives a different cutoff, changing repeat filtering genome-wide; the integer
+        # keeps the stock genome's cutoff (value: 'mid_occ' line of a stock-genome run's log).
         # SAM header lines per sample (same order as sample_names; e.g. PreAlignmentCollapse records_header); [] = none
         Array[File] header_lines = []
         File? no_header # leave unset
