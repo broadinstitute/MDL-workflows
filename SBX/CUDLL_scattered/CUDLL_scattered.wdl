@@ -386,11 +386,10 @@ task CudllGroups {
     Int n_parallel = select_first([parallel_groups, if effective_cpu / threads_per_group > 0 then effective_cpu / threads_per_group else 1])
 
     # The preset sets the priming and the UMI rule; extra args come after it and take precedence.
-    String pass1_args = (if defined(reference_fasta) then "-r " + select_first([reference_fasta]) else "")
-        + (if defined(tags) then " --tags " + select_first([tags]) else "")
+    # File arguments (-r, --calib) are added in the command: in a String declaration Cromwell gives a File its gs:// path.
+    String pass1_args = (if defined(tags) then " --tags " + select_first([tags]) else "")
         + (if no_consensus then " --no-consensus" else "")
         + " --barcode " + barcode_tag + " --umi " + umi_tag + " -x " + preset + (if no_umi_posterior then " --no-umi-posterior" else "")
-        + (if defined(calibration) then " --calib " + select_first([calibration]) else "")
     # --min-ud-support 1 --no-alias-support-ratio --overlap-guard: the decided pass-2 set (the defaults of cudll_cross_locus from
     # 2026-12-03; given explicitly so older images behave the same).
     String pass2_args = "--barcode " + barcode_tag + " --umi " + umi_tag
@@ -403,15 +402,36 @@ task CudllGroups {
         set -euo pipefail
 
         # Group g of the list -> gNNNNN.in.bam (+ .bai); groups.idx = index, name (input BAM without .bam), in input order.
-        i=0
+        # gs:// inputs are not localized by Cromwell (one file at a time, ~21 MB/s: ~33 min for 47 groups): copied here 16 at a time with
+        # samtools cat (BGZF blocks as they are; htslib GCS, token from the metadata server via bash) and indexed in run_group.
+        token() {
+            exec 3<> /dev/tcp/metadata.google.internal/80
+            printf 'GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n' >&3
+            sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' <&3; exec 3>&-
+        }
+        fetch() { # $1 = gs:// path, $2 = local file
+            local a
+            for a in 1 2 3 4 5; do
+                GCS_OAUTH_TOKEN=$(token) samtools cat --no-PG -o "$2.part" "$1" && mv "$2.part" "$2" && return 0
+                echo "[fetch] retry $a: $1" >&2; sleep $((a * 10))
+            done
+            echo "FATAL: cannot fetch $1" >&2; return 1
+        }
+        export -f token fetch
+        i=0; : > fetch.tsv
         while IFS= read -r b; do
             i=$((i + 1)); g=$(printf 'g%05d' "$i")
-            ln -s "$b" "$g.in.bam"
+            if [[ "$b" == gs://* ]]; then printf '%s\t%s\n' "$b" "$g.in.bam" >> fetch.tsv; else ln -s "$b" "$g.in.bam"; fi
             printf '%s\t%s\n' "$i" "$(basename "$b" .bam)" >> groups.idx
         done < ~{write_lines(input_bams)}
+        if [ -s fetch.tsv ]; then
+            s=$SECONDS
+            xargs -a fetch.tsv -P 16 -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r u f <<< "$1"; fetch "$u" "$f"' _ {}
+            echo "[fetch] $(wc -l < fetch.tsv) BAMs, $(du -cshL g?????.in.bam | tail -n1 | cut -f1) in $((SECONDS - s)) s"
+        fi
         i=0
-        while IFS= read -r x; do
-            i=$((i + 1)); ln -s "$x" "$(printf 'g%05d' "$i").in.bam.bai"
+        while IFS= read -r x; do # local indexes only (gs:// ones are rebuilt by run_group)
+            i=$((i + 1)); [[ "$x" == gs://* ]] || ln -s "$x" "$(printf 'g%05d' "$i").in.bam.bai"
         done < ~{write_lines(input_bais)}
         echo "[groups] $(wc -l < groups.idx) groups, ~{n_parallel} at a time, ~{threads_per_group} threads each, machine ~{machine_type}"
 
@@ -427,7 +447,7 @@ task CudllGroups {
         set -e
 
         export BC="~{barcode_tag}" MITO="~{mitochondrial_contig_name}" T="~{threads_per_group}"
-        export P1_ARGS="~{pass1_args}" P1_EXTRA="~{select_first([local_overlap_extra_args, ''])}"
+        export P1_ARGS="~{'-r ' + reference_fasta} ~{pass1_args} ~{'--calib ' + calibration}" P1_EXTRA="~{select_first([local_overlap_extra_args, ''])}"
         export P2_ARGS="~{pass2_args} --identity ~{identity}" P2_EXTRA="~{select_first([cross_locus_extra_args, ''])}"
         export SUPP="~{emit_supplementary_alignments}" FUSION="~{emit_fusion_umi_table}" PASS1_OUT="~{emit_consensus_sorted}" GROUP_OUT="~{emit_group_bams}"
 
@@ -437,7 +457,7 @@ task CudllGroups {
             g=$(printf 'g%05d' "$i"); s=$SECONDS; out="$g.final.bam"
             [ -e "$g.in.bam.bai" ] || samtools index -@ "$T" "$g.in.bam"
             if [ "$SUPP" = true ]; then nm_supp="--sa-read-bam $g.nm.supp.bam"; mi_supp="--sa-read-bam $g.mi.supp.bam"; fi
-            if [ "$FUSION" = true ]; then fus="--fusion-umi-table $name.fusion_umis.tsv.gz"; fi
+            if [ "$FUSION" = true ]; then fus="--fusion-umi-table $g.$name.fusion_umis.tsv.gz"; fi
             if [ "$GROUP_OUT" = true ]; then lvl=""; idx="--write-index"; out="$g.final.bam##idx##$g.final.bam.bai"; fi
             chroms=$(samtools view -H "$g.in.bam" | awk -v m="$MITO" '$1 == "@SQ" { for (i = 2; i <= NF; ++i) if ($i ~ /^SN:/) { c = substr($i, 4); if (c != m) o = (o == "" ? c : o " " c); break } } END { print o }')
 
@@ -453,7 +473,7 @@ task CudllGroups {
             fi
             if [ "$PASS1_OUT" = true ]; then
                 samtools cat "$g.nm.bam" "$g.mi.bam" | samtools sort --no-PG -@ 2 -T "$g.s5" --write-index \
-                    -o "$name.consensus.sorted.bam##idx##$name.consensus.sorted.bam.bai" - 2>> "$g.2_mito.log"
+                    -o "$g.$name.consensus.sorted.bam##idx##$g.$name.consensus.sorted.bam.bai" - 2>> "$g.2_mito.log"
             fi
             local s2=$SECONDS
             samtools merge --no-PG -u -t "$BC" -o - "$g.nm.bam" "$g.mi.bam" \
@@ -497,21 +517,20 @@ task CudllGroups {
         fi
         cat g?????.count | awk '{n += $1; s += $2} END {printf "%.0f\n", n > "read_count.txt"; printf "%.0f\n", s > "raw_read_count.txt"}'
 
-        # Per-group outputs, in input order.
-        : > fusion_list.txt; : > group_bam_list.txt; : > group_bai_list.txt; : > pass1_bam_list.txt; : > pass1_bai_list.txt
-        while IFS=$'\t' read -r i name; do
-            g=$(printf 'g%05d' "$i")
-            [ "$FUSION" = true ] && echo "$name.fusion_umis.tsv.gz" >> fusion_list.txt
-            if [ "$GROUP_OUT" = true ]; then
-                mv "$g.final.bam" "$name.consensus.homology_dedup.sorted.bam"; mv "$g.final.bam.bai" "$name.consensus.homology_dedup.sorted.bam.bai"
-                echo "$name.consensus.homology_dedup.sorted.bam" >> group_bam_list.txt; echo "$name.consensus.homology_dedup.sorted.bam.bai" >> group_bai_list.txt
-            fi
-            if [ "$PASS1_OUT" = true ]; then
-                echo "$name.consensus.sorted.bam" >> pass1_bam_list.txt; echo "$name.consensus.sorted.bam.bai" >> pass1_bai_list.txt
-            fi
-        done < groups.idx
+        # Per-group outputs, named gNNNNN.<group>.* so the globs below list them in input order.
+        if [ "$GROUP_OUT" = true ]; then
+            while IFS=$'\t' read -r i name; do
+                g=$(printf 'g%05d' "$i")
+                mv "$g.final.bam" "$g.$name.consensus.homology_dedup.sorted.bam"; mv "$g.final.bam.bai" "$g.$name.consensus.homology_dedup.sorted.bam.bai"
+            done < groups.idx
+        fi
         echo "[groups] molecules $(cat read_count.txt), raw reads $(cat raw_read_count.txt)"
     >>>
+
+    parameter_meta {
+        input_bams: { localization_optional: true }
+        input_bais: { localization_optional: true }
+    }
 
     output {
         File merged_bam = "~{output_prefix}.CUDLL.bam"
@@ -520,11 +539,12 @@ task CudllGroups {
         File? supplementary_bai = "~{output_prefix}.supplementary_alignments.merged.bam.bai"
         File read_count_txt = "read_count.txt"
         File raw_read_count_txt = "raw_read_count.txt"
-        Array[File] fusion_umi_tables = read_lines("fusion_list.txt")
-        Array[File] group_bams = read_lines("group_bam_list.txt")
-        Array[File] group_bais = read_lines("group_bai_list.txt")
-        Array[File] pass1_bams = read_lines("pass1_bam_list.txt")
-        Array[File] pass1_bais = read_lines("pass1_bai_list.txt")
+        # globs, not read_lines(): GCP Batch does not delocalize File outputs named only through read_lines
+        Array[File] fusion_umi_tables = glob("g?????.*.fusion_umis.tsv.gz")
+        Array[File] group_bams = glob("g?????.*.consensus.homology_dedup.sorted.bam")
+        Array[File] group_bais = glob("g?????.*.consensus.homology_dedup.sorted.bam.bai")
+        Array[File] pass1_bams = glob("g?????.*.consensus.sorted.bam")
+        Array[File] pass1_bais = glob("g?????.*.consensus.sorted.bam.bai")
     }
 
     # GCP Batch rejects predefinedMachineType + explicit cpu/memory together; omit them.
