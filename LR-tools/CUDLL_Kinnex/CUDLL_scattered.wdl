@@ -156,7 +156,7 @@ workflow CUDLL_scattered {
         Array[File?] CUDLL_pass1_only_bam      = MergeShardConsensusSortedBams.merged_bam
         Array[File?] CUDLL_pass1_only_bai      = MergeShardConsensusSortedBams.merged_bai
         Int    CUDLL_total_reads               = read_int(select_first([MergeFinalBams.read_count_txt]))
-        Int    CUDLL_total_raw_reads           = read_int(select_first([MergeFinalBams.raw_read_count_txt]))
+        Float  CUDLL_total_raw_reads           = read_float(select_first([MergeFinalBams.raw_read_count_txt])) # Float: sums pass 2^31 (Cromwell Int is 32-bit)
     }
 }
 

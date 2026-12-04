@@ -203,7 +203,7 @@ workflow CUDLL_scattered {
         File   CUDLL_bam                       = MergeFinalBams.merged_bam
         File   CUDLL_bai                       = MergeFinalBams.merged_bai
         # Raw reads behind the molecules (sum of DC); CUDLL_total_reads below = molecules
-        Int    CUDLL_total_raw_reads           = read_int(select_first([MergeFinalBams.raw_read_count_txt]))
+        Float  CUDLL_total_raw_reads           = read_float(select_first([MergeFinalBams.raw_read_count_txt])) # Float: sums pass 2^31 (Cromwell Int is 32-bit)
         File?  CUDLL_supplementary_bam         = MergeSupplementaryBams.merged_bam
         File?  CUDLL_supplementary_bai         = MergeSupplementaryBams.merged_bai
         Array[File]  CUDLL_pass2_shards_bam    = CrossLocus.final_bam
