@@ -4,7 +4,8 @@ version 1.0
 # reads (CUDLL_supplementary_bam -> BamToFastq), which stays as it is so both can be compared.
 # Per CUDLL shard: CUDLL's fusion UMI table lists the chimeric molecules of the final BAM (SA, DC > DS) with their pass-1 UMIs;
 # collapse --regroup collapses only those reads of the shard's input BAM, each under its molecule's UB, and splits off chimeric
-# reads that the molecule's other reads contradict. Records carry CB / UB in the FASTQ header (CTAT-LR-fusion names them
+# reads that the molecule's other reads contradict (likely template-switch / RT-PCR chimeras): dropped, or with keep_split written
+# as their own records tagged ZS:i:1. Records carry CB / UB in the FASTQ header (CTAT-LR-fusion names them
 # CB^UMI^record) and ZJ (chimeric members, junction, members reaching past it).
 # CTAT-LR-fusion: transcripts = fusion_records_fastq; num_total_reads = CUDLL_total_reads (molecules), not the raw read count.
 workflow CUDLL_FusionRegroup {
@@ -14,9 +15,10 @@ workflow CUDLL_FusionRegroup {
         String sample_name
         String priming                 # 5p | 3p (as for CUDLL)
         Int ref_end_tol = 2
+        Boolean keep_split = false     # write split-off chimeric members as records (ZS:i:1) instead of dropping them
         String extra_args = ""         # other collapse options
         String? machine_type           # default per shard: c3d-standard-8 (32 GB), or c3d-highmem-8 (64 GB) when the table predicts > 24 GB
-        String docker_image            # precollapse >= 0.2.0 (collapse --regroup); >= 0.3.1 for aligned collapse records as input
+        String docker_image            # precollapse >= 0.3.3 (--keep-split; split-off members dropped by default)
     }
 
     scatter (i in range(length(input_bams))) {
@@ -26,6 +28,7 @@ workflow CUDLL_FusionRegroup {
                 umi_table = fusion_umi_tables[i],
                 priming = priming,
                 ref_end_tol = ref_end_tol,
+                keep_split = keep_split,
                 extra_args = extra_args,
                 machine_type = machine_type,
                 docker_image = docker_image
@@ -51,6 +54,7 @@ task Regroup {
         File umi_table
         String priming
         Int ref_end_tol
+        Boolean keep_split
         String extra_args
         String? machine_type
         String docker_image
@@ -65,7 +69,7 @@ task Regroup {
     command <<<
         set -euo pipefail
         echo "machine ~{machine}, estimated peak ~{est_gb} GB" > ~{prefix}.collapse.log
-        collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --regroup ~{umi_table} \
+        collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{if keep_split then '--keep-split' else ''} ~{extra_args} --regroup ~{umi_table} \
             -o ~{prefix}.fusion_records.fq.gz ~{input_bam} 2>> ~{prefix}.collapse.log
     >>>
 
