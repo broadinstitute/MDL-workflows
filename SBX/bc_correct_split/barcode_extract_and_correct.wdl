@@ -660,14 +660,14 @@ workflow BC_Barcode_Extract_And_Correct_Array {
 
         # Grouping (cuts the fixed per-task cost: VM start, image pull, localization): pass 1 runs shards_per_task raw shards
         # per task as pass1_lanes parallel streams; pass 2 runs pass2_groups_per_task pass-1 groups per task. Outputs are per
-        # group (named after the group's first shard): fastq_pairs[g] = the group's matched lane files + its corrected file.
+        # group (named after the group's first shard): group_reads[g] = the group's matched lane files + its corrected file.
         Int shards_per_task = 4
         Int pass1_lanes = 2
         Int pass2_groups_per_task = 8
 
         # Format of the matched / corrected / discarded reads: fastq (gzip FASTQ, tags in the header comment; what minimap2 reads)
         # or bam (unaligned BAM, BGZF, typed tags; smaller and cheaper to write and read, for the pre-alignment collapse step;
-        # needs an image whose bc_correct_split has --out-format). The outputs keep their names (fastq_pairs, matched_fastqs, ...) in both formats.
+        # needs an image whose bc_correct_split has --out-format). Outputs: group_reads, matched_reads, corrected_reads, discarded_reads in either format; unmatched_fastqs stay FASTQ.
         String out_format = "fastq"
 
         # Orientation of the step-1 reads for libraries whose cDNA is the reverse complement of the sequenced read (3'): cdna
@@ -1037,16 +1037,17 @@ workflow BC_Barcode_Extract_And_Correct_Array {
     }
 
     output {
+        # *_reads: gzip FASTQ or unaligned BAM, as out_format.
         # per group (shards_per_task raw shards): the group's matched lane files + its corrected file; group_names names them
-        # (the first shard's sample name). The alignment step takes fastq_pairs with group_names as its sample names.
-        Array[Array[File]] fastq_pairs = group_fastqs
+        # (the first shard's sample name). The alignment step (fastq) or the pre-alignment collapse (bam) takes group_reads.
+        Array[Array[File]] group_reads = group_fastqs
         Array[String] group_names = group_name
-        # bucket-ordered bam: the .bkt index of each fastq_pairs file (same nesting and order); empty otherwise
+        # bucket-ordered bam: the .bkt index of each group_reads file (same nesting and order); empty otherwise
         Array[Array[File]] bucket_indexes = group_bucket_index
         # Optional compatibility:
-        Array[File] matched_fastqs = flatten(pass1.matched_fastqs)
-        Array[File] corrected_fastqs = corrected_per_group
-        Array[File] discarded_fastqs = if generate_discarded then flatten(pass2.discarded_fastqs) else []
+        Array[File] matched_reads = flatten(pass1.matched_fastqs)
+        Array[File] corrected_reads = corrected_per_group
+        Array[File] discarded_reads = if generate_discarded then flatten(pass2.discarded_fastqs) else []
         Array[File] unmatched_fastqs = if output_unmatched then flatten(pass1.unmatched_fastqs) else []
         File merged_counts_table = merged_counts_output
         File read_accounting_per_shard = read_accounting.per_shard

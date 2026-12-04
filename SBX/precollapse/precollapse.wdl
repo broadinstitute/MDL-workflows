@@ -15,7 +15,7 @@ version 1.0
 
 workflow PreAlignmentCollapse {
     input {
-        # step-1 outputs: fastq_pairs (bam) and bucket_indexes, same nesting and order
+        # step-1 outputs: group_reads (bam) and bucket_indexes, same nesting and order
         Array[Array[File]] step1_bams
         Array[Array[File]] step1_bucket_indexes
         String sample_name
