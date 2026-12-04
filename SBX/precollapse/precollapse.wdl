@@ -30,7 +30,7 @@ workflow PreAlignmentCollapse {
 
         String machine_type = "c3d-highcpu-8" # 16 GB; fallback c3d-highcpu-16 (threads follow the machine's vCPUs)
         Int preemptible = 3
-        String docker
+        String docker                       # precollapse >= 0.3.2: GCS range reads retried, token refreshed
     }
 
     Array[File] bams = flatten(step1_bams)
@@ -279,10 +279,15 @@ task Collapse_Shard {
     command <<<
         set -euo pipefail
         if grep -q $'^gs://' ~{manifest}; then
-          # short-lived token of the VM's service account (metadata server; no key); htslib sends it with each gs:// request
-          export GCS_OAUTH_TOKEN=$(curl -sf -H 'Metadata-Flavor: Google' \
+          # short-lived tokens of the VM's service account (metadata server; no key), refreshed every 2 min: collapse >= 0.3.2 sends
+          # the current one with each range request (GCS_TOKEN_FILE) and retries refused requests; older images use GCS_OAUTH_TOKEN
+          token() { curl -sf -H 'Metadata-Flavor: Google' \
             http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])'; }
+          token > gcs_token
+          export GCS_TOKEN_FILE=$PWD/gcs_token GCS_OAUTH_TOKEN=$(cat gcs_token)
+          ( while sleep 120; do token > gcs_token.tmp && mv gcs_token.tmp gcs_token; done ) > /dev/null 2>&1 &
+          trap "kill $! 2> /dev/null" EXIT
         fi
         if [[ "~{write_tie_tables}" == true ]]; then
           collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
