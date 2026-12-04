@@ -396,8 +396,8 @@ task Summarize_Read_Accounting {
         p1 = open("~{write_lines(pass1_read_stats)}").read().splitlines()
         p2 = open("~{write_lines(pass2_read_stats)}").read().splitlines()
 
-        def load(line):
-            return {k: int(v) for k, v in (kv.split("=") for kv in line.strip(";").split(";"))}
+        def load(line): # images <= 0.5.0 print sums > 2^31 as 1.2e+09 (mawk); only base counts get that large
+            return {k: int(v) if v.lstrip("-").isdigit() else round(float(v)) for k, v in (kv.split("=") for kv in line.strip(";").split(";"))}
 
         cols = [
             ("raw_reads", lambda t, a, b: t["stage1_input_reads"]),
