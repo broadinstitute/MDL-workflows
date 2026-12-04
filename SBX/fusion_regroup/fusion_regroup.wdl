@@ -7,7 +7,7 @@ version 1.0
 # reads that the molecule's other reads contradict. Records carry CB / UB in the FASTQ header (CTAT-LR-fusion names them
 # CB^UMI^record) and ZJ (chimeric members, junction, members reaching past it).
 # CTAT-LR-fusion: transcripts = fusion_records_fastq; num_total_reads = CUDLL_total_reads (molecules), not the raw read count.
-workflow FusionRegroup {
+workflow CUDLL_FusionRegroup {
     input {
         Array[File]+ input_bams        # CUDLL_scattered input_bams (aligned reads)
         Array[File]+ fusion_umi_tables # CUDLL_scattered CUDLL_fusion_umi_tables (emit_fusion_umi_tables = true), same order as input_bams
