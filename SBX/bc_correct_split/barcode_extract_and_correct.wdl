@@ -339,20 +339,23 @@ task BC_Correct_Pass2 {
         export -f run_group
         # xargs exits non-zero if any group failed
         xargs -P ~{parallel} -I{} bash -c 'set -euo pipefail; run_group "$1"' _ {} < groups.txt
-        : > corrected.list; : > corrected_bkt.list; : > readstats.list; : > readstats_lines.txt
+        # file outputs are globs (Terra's "delete intermediate outputs" removes read_lines() file outputs); a zero-padded
+        # position prefix makes their name order the input group order
+        : > readstats_lines.txt; i=0
         while read -r g; do
-          echo "$g.corrected.~{out_ext}" >> corrected.list
-          if [[ -e "$g.corrected.~{out_ext}.bkt" ]]; then echo "$g.corrected.~{out_ext}.bkt" >> corrected_bkt.list; fi
-          echo "$g.pass2.readstats.txt" >> readstats.list
-          { tail -n +2 "$g.pass2.readstats.txt" | tr '\t\n' '=;'; echo; } >> readstats_lines.txt
+          i=$((i + 1)); p=$(printf 'g%04d' "$i")
+          mv "$g.corrected.~{out_ext}" "$p.$g.corrected.~{out_ext}"
+          if [[ -e "$g.corrected.~{out_ext}.bkt" ]]; then mv "$g.corrected.~{out_ext}.bkt" "$p.$g.corrected.~{out_ext}.bkt"; fi
+          mv "$g.pass2.readstats.txt" "$p.$g.pass2.readstats.txt"
+          { tail -n +2 "$p.$g.pass2.readstats.txt" | tr '\t\n' '=;'; echo; } >> readstats_lines.txt
         done < groups.txt
     >>>
 
     output {
-        # one per group, in input group order
-        Array[File] corrected_fastqs = read_lines("corrected.list")
-        Array[File] corrected_bucket_index = read_lines("corrected_bkt.list") # bucket-ordered bam only
-        Array[File] read_stats = read_lines("readstats.list")
+        # one per group, in input group order (g0001., g0002., ... prefixes)
+        Array[File] corrected_fastqs = glob("g[0-9][0-9][0-9][0-9].*.corrected.~{out_ext}")
+        Array[File] corrected_bucket_index = glob("g[0-9][0-9][0-9][0-9].*.corrected.~{out_ext}.bkt") # bucket-ordered bam only
+        Array[File] read_stats = glob("g[0-9][0-9][0-9][0-9].*.pass2.readstats.txt")
         Array[String] read_stats_lines = read_lines("readstats_lines.txt")
         Array[File] discarded_fastqs = glob("*.discarded*.~{out_ext}")
     }
