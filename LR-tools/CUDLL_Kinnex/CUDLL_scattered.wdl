@@ -594,9 +594,10 @@ task MergeFinalBams {
 
         if [ "~{count_reads}" = "true" ]; then
             # Molecules: the final BAM also has records for supplementary pieces of chimeras (DC = DS); count the others.
-            # Raw reads: sum of their DC (reads per molecule; 1 when absent).
-            samtools view -@ 4 --keep-tag DC -F 0x904 -e '![DS] || [DC] > [DS]' "~{output_name}" \
-                | awk -F'\t' '{n++; d=1; for(i=12;i<=NF;i++) if(substr($i,1,5)=="DC:i:") d=substr($i,6)+0; s+=d} END{print n+0 > "read_count.txt"; print s+0 > "raw_read_count.txt"}'
+            # Raw reads: sum of DC - DS over all records (DS = part of DC that entered through supplementary alignments, so a split
+            # read counts once; DC 1 when absent).
+            samtools view -@ 4 --keep-tag DC,DS -F 0x904 "~{output_name}" \
+                | awk -F'\t' '{d=1; e=0; for(i=12;i<=NF;i++){t=substr($i,1,5); if(t=="DC:i:") d=substr($i,6)+0; else if(t=="DS:i:") e=substr($i,6)+0} if(!e || d>e) n++; s+=d-e} END{print n+0 > "read_count.txt"; print s+0 > "raw_read_count.txt"}'
         fi
     >>>
 
