@@ -15,6 +15,11 @@ workflows:
     primaryDescriptorPath: /SBX/CUDLL_scattered/CUDLL_scattered.wdl
     authors:
       - orcid: 0000-0002-2603-1660
+  - name: FusionRegroup
+    subclass: WDL
+    primaryDescriptorPath: /SBX/fusion_regroup/fusion_regroup.wdl
+    authors:
+      - orcid: 0000-0002-2603-1660
   - name: IsoQuantMakeDB
     subclass: WDL
     primaryDescriptorPath: /LR-tools/IsoQuant/IsoQuantMakeDB.wdl

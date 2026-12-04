@@ -202,6 +202,8 @@ workflow CUDLL_scattered {
     output {
         File   CUDLL_bam                       = MergeFinalBams.merged_bam
         File   CUDLL_bai                       = MergeFinalBams.merged_bai
+        # Raw reads behind the molecules (sum of DC); CUDLL_total_reads below = molecules
+        Int    CUDLL_total_raw_reads           = read_int(select_first([MergeFinalBams.raw_read_count_txt]))
         File?  CUDLL_supplementary_bam         = MergeSupplementaryBams.merged_bam
         File?  CUDLL_supplementary_bai         = MergeSupplementaryBams.merged_bai
         Array[File]  CUDLL_pass2_shards_bam    = CrossLocus.final_bam
@@ -773,7 +775,9 @@ task MergeFinalBams {
 
         if [ "~{count_reads}" = "true" ]; then
             # Molecules: the final BAM also has records for supplementary pieces of chimeras (DC = DS); count the others.
-            samtools view -c -@ 4 -F 0x904 -e '![DS] || [DC] > [DS]' "~{output_name}" > read_count.txt
+            # Raw reads: sum of their DC (reads per molecule; 1 when absent).
+            samtools view -@ 4 --keep-tag DC -F 0x904 -e '![DS] || [DC] > [DS]' "~{output_name}" \
+                | awk -F'\t' '{n++; d=1; for(i=12;i<=NF;i++) if(substr($i,1,5)=="DC:i:") d=substr($i,6)+0; s+=d} END{print n+0 > "read_count.txt"; print s+0 > "raw_read_count.txt"}'
         fi
     >>>
 
@@ -781,6 +785,7 @@ task MergeFinalBams {
         File merged_bam = "~{output_name}"
         File merged_bai = "~{output_name}.bai"
         File? read_count_txt = "read_count.txt"
+        File? raw_read_count_txt = "raw_read_count.txt"
     }
 
     runtime {
