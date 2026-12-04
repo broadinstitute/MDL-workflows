@@ -25,6 +25,11 @@ workflows:
     primaryDescriptorPath: /SBX/fusion_regroup/fusion_regroup.wdl
     authors:
       - orcid: 0000-0002-2603-1660
+  - name: PacBio_MartiReads
+    subclass: WDL
+    primaryDescriptorPath: /SBX/pacbio_marti_reads/pacbio_marti_reads.wdl
+    authors:
+      - orcid: 0000-0002-2603-1660
   - name: IsoQuantMakeDB
     subclass: WDL
     primaryDescriptorPath: /LR-tools/IsoQuant/IsoQuantMakeDB.wdl
