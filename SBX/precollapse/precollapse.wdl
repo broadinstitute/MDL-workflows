@@ -113,7 +113,7 @@ workflow PreAlignmentCollapse {
 task Plan_Shards {
     input {
         Array[File] bams           # not localized: only their paths go into the manifests
-        Array[File] bucket_indexes # small, localized
+        Array[File] bucket_indexes # small: not localized, fetched in parallel by the command
         Int target_reads
         Int? batch_reads
         String machine_type
@@ -122,11 +122,39 @@ task Plan_Shards {
 
     parameter_meta {
         bams: { localization_optional: true }
+        bucket_indexes: { localization_optional: true }
     }
 
     command <<<
         set -euo pipefail
-        paste ~{write_lines(bams)} ~{write_lines(bucket_indexes)} > files.tsv
+        # gs:// inputs are fetched here in parallel (Cromwell localizes many small files one by one, ~2 s each); local paths are used as given
+        fetch_list() { # $1 = list of paths, $2 = dir; writes the local paths, same order, to stdout
+          python3 - "$1" "$2" <<'PY'
+        import concurrent.futures as cf, json, os, sys, time, urllib.parse, urllib.request
+        paths, out = open(sys.argv[1]).read().split(), sys.argv[2]
+        os.makedirs(out, exist_ok=True)
+        tok = os.environ.get("GCS_OAUTH_TOKEN")
+        if not tok and any(p.startswith("gs://") for p in paths):
+            r = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token", headers={"Metadata-Flavor": "Google"})
+            tok = json.load(urllib.request.urlopen(r, timeout=30))["access_token"]
+        def get(ip):
+            i, p = ip
+            if not p.startswith("gs://"): return p
+            b, o = p[5:].split("/", 1)
+            dst = os.path.join(out, f"{i:06d}_{os.path.basename(o)}")
+            url = f"https://storage.googleapis.com/storage/v1/b/{b}/o/{urllib.parse.quote(o, safe='')}?alt=media"
+            for a in range(5):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + tok}), timeout=60) as r, open(dst, "wb") as f: f.write(r.read())
+                    return dst
+                except Exception as e:
+                    if a == 4: sys.exit(f"cannot fetch {p}: {e}")
+                    time.sleep(2 ** a)
+        with cf.ThreadPoolExecutor(32) as ex: print("\n".join(ex.map(get, enumerate(paths))))
+        PY
+        }
+        fetch_list ~{write_lines(bucket_indexes)} bkt > bkt.list
+        paste ~{write_lines(bams)} bkt.list > files.tsv
         batch=~{if defined(batch_reads) then select_first([batch_reads]) else -1}
         if [ "$batch" -lt 0 ]; then
           # half the collapse machine's RAM, 1 GB kept back, ~0.55 GB per M reads (measured peak, 8-16 threads)
@@ -157,14 +185,45 @@ task Plan_Shards {
 
 task Group_Shards {
     input {
-        Array[File] logs # collapse logs, shard order ("[collapse] records N;")
+        Array[File] logs # collapse logs, shard order ("[collapse] records N;"); not localized, fetched in parallel by the command
         Int target_records
         String docker
     }
 
+    parameter_meta {
+        logs: { localization_optional: true }
+    }
+
     command <<<
         set -euo pipefail
-        python3 - ~{target_records} ~{sep=' ' logs} <<'PY'
+        # gs:// inputs are fetched here in parallel (Cromwell localizes many small files one by one, ~2 s each); local paths are used as given
+        fetch_list() { # $1 = list of paths, $2 = dir; writes the local paths, same order, to stdout
+          python3 - "$1" "$2" <<'PY'
+        import concurrent.futures as cf, json, os, sys, time, urllib.parse, urllib.request
+        paths, out = open(sys.argv[1]).read().split(), sys.argv[2]
+        os.makedirs(out, exist_ok=True)
+        tok = os.environ.get("GCS_OAUTH_TOKEN")
+        if not tok and any(p.startswith("gs://") for p in paths):
+            r = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token", headers={"Metadata-Flavor": "Google"})
+            tok = json.load(urllib.request.urlopen(r, timeout=30))["access_token"]
+        def get(ip):
+            i, p = ip
+            if not p.startswith("gs://"): return p
+            b, o = p[5:].split("/", 1)
+            dst = os.path.join(out, f"{i:06d}_{os.path.basename(o)}")
+            url = f"https://storage.googleapis.com/storage/v1/b/{b}/o/{urllib.parse.quote(o, safe='')}?alt=media"
+            for a in range(5):
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + tok}), timeout=60) as r, open(dst, "wb") as f: f.write(r.read())
+                    return dst
+                except Exception as e:
+                    if a == 4: sys.exit(f"cannot fetch {p}: {e}")
+                    time.sleep(2 ** a)
+        with cf.ThreadPoolExecutor(32) as ex: print("\n".join(ex.map(get, enumerate(paths))))
+        PY
+        }
+        fetch_list ~{write_lines(logs)} logs > logs.list
+        python3 - ~{target_records} $(cat logs.list) <<'PY'
         import json, re, sys
         target, logs = int(sys.argv[1]), sys.argv[2:]
         n = []
