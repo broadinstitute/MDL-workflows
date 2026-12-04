@@ -7,8 +7,9 @@ version 1.0
 # reads its byte range of every BAM straight from GCS (no localization) and writes cDNA-oriented consensus records (FASTQ, BGZF)
 # for the alignment step. Optionally the first shard is first run as a calibration that measures the error profile on its own
 # families and writes the tie tables every shard then uses.
-# Each shard is cut again into batches of whole buckets (batch_reads); collapse loads, collapses and frees one batch at a time, so
-# its memory follows the largest batch (~3 GB at 4 M reads), not the shard, and the shard size only sets the task length.
+# Each shard is cut again into batches of whole buckets (a CB never spans buckets); collapse loads, collapses and frees one batch at
+# a time, so its memory follows the largest batch (~0.55 GB per M reads), not the shard, and the shard size only sets the task length.
+# The batch size follows the machine's RAM unless batch_reads is given.
 # Consecutive shards are then grouped up to target_records_per_group records: one group = one alignment task and, sorted, one
 # CUDLL input (shards hold disjoint bucket intervals, so every CB is in exactly one group; no barcode re-sharding needed).
 
@@ -21,7 +22,7 @@ workflow PreAlignmentCollapse {
         String priming                       # 5p | 3p (library); reads are processed as sequenced, records are written in cDNA orientation
 
         Int target_reads_per_shard = 60000000 # task length: ~2.7 CPU-min per M reads (5p), ~21 min on c3d-highcpu-8
-        Int batch_reads = 4000000            # reads loaded at once (~0.55 GB per M; a bucket larger than this is its own batch); 0 = whole shard
+        Int? batch_reads                     # reads loaded at once (a bucket larger than this is its own batch); default from machine_type RAM: (RAM / 2 - 1 GB) / 0.55 GB per M; 0 = whole shard
         Boolean calibrate = true             # tie tables from the first shard's families (else the tables compiled into collapse)
         Int ref_end_tol = 2
         Int target_records_per_group = 6000000 # records per alignment / CUDLL group (a shard above it is its own group)
@@ -41,6 +42,7 @@ workflow PreAlignmentCollapse {
             bucket_indexes = bucket_indexes,
             target_reads = target_reads_per_shard,
             batch_reads = batch_reads,
+            machine_type = machine_type,
             docker = docker
     }
 
@@ -113,7 +115,8 @@ task Plan_Shards {
         Array[File] bams           # not localized: only their paths go into the manifests
         Array[File] bucket_indexes # small, localized
         Int target_reads
-        Int batch_reads
+        Int? batch_reads
+        String machine_type
         String docker
     }
 
@@ -124,7 +127,17 @@ task Plan_Shards {
     command <<<
         set -euo pipefail
         paste ~{write_lines(bams)} ~{write_lines(bucket_indexes)} > files.tsv
-        plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads ~{batch_reads} --prefix shard_
+        batch=~{if defined(batch_reads) then select_first([batch_reads]) else -1}
+        if [ "$batch" -lt 0 ]; then
+          # half the collapse machine's RAM, 1 GB kept back, ~0.55 GB per M reads (measured peak, 8-16 threads)
+          mt=~{machine_type}; v=${mt##*-}
+          case "$mt" in *-highcpu-*) gb=$((v * 2)) ;; *-standard-*) gb=$((v * 4)) ;; *-highmem-*) gb=$((v * 8)) ;; *) gb=0 ;; esac
+          if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$gb" -eq 0 ]; then echo "cannot derive RAM from machine type $mt: set batch_reads" >&2; exit 1; fi
+          m=$(( (gb * 500 - 1000) / 550 )); [ "$m" -ge 1 ] || m=1
+          batch=$((m * 1000000))
+        fi
+        echo "machine ~{machine_type}, batch_reads $batch" | tee batch_reads.txt
+        plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch --prefix shard_
         ls shard_[0-9][0-9][0-9][0-9].tsv > manifests.list
     >>>
 
