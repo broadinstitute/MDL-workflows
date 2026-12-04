@@ -138,11 +138,11 @@ task Plan_Shards {
         fi
         echo "machine ~{machine_type}, batch_reads $batch" | tee batch_reads.txt
         plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch --prefix shard_
-        ls shard_[0-9][0-9][0-9][0-9].tsv > manifests.list
     >>>
 
     output {
-        Array[File] manifests = read_lines("manifests.list")
+        # glob, not read_lines: GCP Batch does not delocalize files named only through read_lines(); zero-padded names sort in shard order
+        Array[File] manifests = glob("shard_[0-9][0-9][0-9][0-9].tsv")
         File summary = "shard_summary.tsv"
     }
 
