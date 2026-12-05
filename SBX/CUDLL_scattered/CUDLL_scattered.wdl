@@ -409,11 +409,19 @@ task CudllGroups {
             printf 'GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n' >&3
             sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' <&3; exec 3>&-
         }
+        # samtools cat ends its copy on a read error as on the end of the file: it then warns "Unexpected block structure ... Possible output
+        # corruption" and exits 0 (a cut between BGZF blocks gives a valid, truncated BAM), so its messages count as a failure too.
+        # Timeouts: a stalled token request or transfer is retried instead of hanging the task.
         fetch() { # $1 = gs:// path, $2 = local file
-            local a
+            local a tok
             for a in 1 2 3 4 5; do
-                GCS_OAUTH_TOKEN=$(token) samtools cat --no-PG -o "$2.part" "$1" && mv "$2.part" "$2" && return 0
-                echo "[fetch] retry $a: $1" >&2; sleep $((a * 10))
+                tok=$(timeout 30 bash -c token) || tok=""
+                if GCS_OAUTH_TOKEN=$tok timeout 3600 samtools cat --no-PG -o "$2.part" "$1" 2> "$2.err" \
+                    && ! grep -qE 'Unexpected block structure|truncated|ERROR|\[E::' "$2.err"; then
+                    [ ! -s "$2.err" ] || cat "$2.err" >&2
+                    mv "$2.part" "$2"; rm -f "$2.err"; return 0
+                fi
+                echo "[fetch] retry $a: $1: $(tr '\n' ' ' < "$2.err" | cut -c1-300)" >&2; rm -f "$2.part"; sleep $((a * 10))
             done
             echo "FATAL: cannot fetch $1" >&2; return 1
         }
