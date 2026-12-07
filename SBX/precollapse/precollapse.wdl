@@ -5,8 +5,9 @@ version 1.0
 # .bkt indexes. A planning task cuts the bucket range into contiguous intervals of about target_reads_per_shard reads (summed over
 # every input file, so several runs of one library can be collapsed together if their step 1 used the same buckets); each shard
 # reads its byte range of every BAM straight from GCS (no localization) and writes cDNA-oriented consensus records (FASTQ, BGZF)
-# for the alignment step. Optionally the first shard is first run as a calibration that measures the error profile on its own
-# families and writes the tie tables every shard then uses.
+# for the alignment step. Optionally a calibration run first measures the error profile on the families of the first
+# calibration_reads reads (a range of whole buckets, independent of the shard size) and writes the tie tables every shard then uses;
+# tie_tables_file given instead (e.g. another library's calibration when this one has too few deep families) skips it.
 # Each shard is cut again into batches of whole buckets (a CB never spans buckets); collapse loads, collapses and frees one batch at
 # a time, so its memory follows the largest batch, not the shard, and the shard size only sets the task length.
 # The batch size follows the machine's RAM and the library's BAM bytes per read (PacBio reads take ~2x the bytes of SBX reads) unless
@@ -24,7 +25,9 @@ workflow PreAlignmentCollapse {
 
         Int target_reads_per_shard = 60000000 # task length: ~2.7 CPU-min per M reads (5p), ~21 min on c3d-highcpu-8
         Int? batch_reads                     # reads loaded at once (a bucket larger than this is its own batch); default: (RAM / 2 - 1 GB) / 3.5 GB per GB of step-1 BAM, in reads at the library's mean bytes per read; 0 = whole shard
-        Boolean calibrate = true             # tie tables from the first shard's families (else the tables compiled into collapse)
+        Boolean calibrate = true             # tie tables from the families of the first calibration_reads reads (else the tables compiled into collapse)
+        Int calibration_reads = 60000000     # collapse needs >= 100 M evaluated bases in families of >= 6 reads, else it writes the compiled tables
+        File? tie_tables_file                # given: used by every shard, no calibration run
         Int ref_end_tol = 2
         Int target_records_per_group = 6000000 # records per alignment / CUDLL group (a shard above it is its own group)
         String extra_collapse_args = ""
@@ -42,15 +45,16 @@ workflow PreAlignmentCollapse {
             bams = bams,
             bucket_indexes = bucket_indexes,
             target_reads = target_reads_per_shard,
+            calibration_reads = calibration_reads,
             batch_reads = batch_reads,
             machine_type = machine_type,
             docker = docker
     }
 
-    if (calibrate) {
+    if (calibrate && !defined(tie_tables_file)) {
         call Collapse_Shard as calibration {
             input:
-                manifest = Plan_Shards.manifests[0],
+                manifest = Plan_Shards.calibration_manifest,
                 bams = bams,
                 priming = priming,
                 out_name = sample_name + ".calibration",
@@ -63,6 +67,8 @@ workflow PreAlignmentCollapse {
         }
     }
 
+    File? tables_used = if defined(tie_tables_file) then tie_tables_file else calibration.tie_tables
+
     scatter (i in range(length(Plan_Shards.manifests))) {
         call Collapse_Shard {
             input:
@@ -70,7 +76,7 @@ workflow PreAlignmentCollapse {
                 bams = bams,
                 priming = priming,
                 out_name = sample_name + ".shard" + (i + 1),
-                tie_tables_in = calibration.tie_tables,
+                tie_tables_in = tables_used,
                 ref_end_tol = ref_end_tol,
                 extra_args = extra_collapse_args,
                 machine_type = machine_type,
@@ -104,7 +110,7 @@ workflow PreAlignmentCollapse {
         File group_plan = Group_Shards.summary
         Array[File] collapse_stats = Collapse_Shard.log
         File shard_plan = Plan_Shards.summary
-        File? tie_tables = calibration.tie_tables
+        File? tie_tables = tables_used # the calibration's or tie_tables_file
         File? error_profile = calibration.profile
         # SAM @CO lines (priming=, output_orient=) for the aligned records BAM: minimap2 headerLines input
         File? records_header = Collapse_Shard.header_lines[0]
@@ -116,6 +122,7 @@ task Plan_Shards {
         Array[File] bams           # not localized: only their paths go into the manifests
         Array[File] bucket_indexes # small: not localized, fetched in parallel by the command
         Int target_reads
+        Int calibration_reads
         Int? batch_reads
         String machine_type
         String docker
@@ -169,12 +176,15 @@ task Plan_Shards {
         fi
         echo "machine ~{machine_type}, BAM bytes per read ${bpr:-n/a}, batch_reads $batch" | tee batch_reads.txt
         plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch --prefix shard_
+        # calibration range: the first interval of a cut at calibration_reads
+        plan_buckets.py --files files.tsv --target-reads ~{calibration_reads} --batch-reads $batch --prefix calib_
     >>>
 
     output {
         # glob, not read_lines: GCP Batch does not delocalize files named only through read_lines(); zero-padded names sort in shard order
         Array[File] manifests = glob("shard_[0-9][0-9][0-9][0-9].tsv")
         File summary = "shard_summary.tsv"
+        File calibration_manifest = "calib_0001.tsv"
     }
 
     runtime {
