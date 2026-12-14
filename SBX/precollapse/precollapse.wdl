@@ -190,7 +190,7 @@ task Plan_Shards {
     runtime {
         docker: docker
         cpu: 1
-        memory: "2 GB"
+        memory: "8 GB"   # reads every step-1 bucket index: 1.74 GB peak at 2,004 indexes (2 GB VMs hung: VMReportingTimeout)
         disks: "local-disk 10 HDD"
         preemptible: 3
     }
