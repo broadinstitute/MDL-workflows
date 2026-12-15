@@ -25,6 +25,7 @@ workflow PreAlignmentCollapse {
 
         Int target_reads_per_shard = 60000000 # task length: ~2.7 CPU-min per M reads (5p), ~21 min on c3d-highcpu-8
         Int? batch_reads                     # reads loaded at once (a bucket larger than this is its own batch); default: (RAM / 2 - 1 GB) / 3.5 GB per GB of step-1 BAM, in reads at the library's mean bytes per read; 0 = whole shard
+        Int? batch_bases                     # optional: also close a batch when its bases (sum of read lengths) would pass this; needs step-1 bucket indexes with a bases column (#bucket_index 2, barcode_extract_and_correct >= the bases release) and precollapse >= 0.3.7, else ignored with a warning. Peak RAM ~ 1.94 + 1.27 GiB per Gbase of the largest batch (8 threads): c3d-highcpu-8 -> ~10000000000. Unset = reads only (same plan as before)
         Boolean calibrate = true             # tie tables from the families of the first calibration_reads reads (else the tables compiled into collapse)
         Int calibration_reads = 60000000     # collapse needs >= 100 M evaluated bases in families of >= 6 reads, else it writes the compiled tables
         File? tie_tables_file                # given: used by every shard, no calibration run
@@ -47,6 +48,7 @@ workflow PreAlignmentCollapse {
             target_reads = target_reads_per_shard,
             calibration_reads = calibration_reads,
             batch_reads = batch_reads,
+            batch_bases = batch_bases,
             machine_type = machine_type,
             docker = docker
     }
@@ -124,6 +126,7 @@ task Plan_Shards {
         Int target_reads
         Int calibration_reads
         Int? batch_reads
+        Int? batch_bases
         String machine_type
         String docker
     }
@@ -175,9 +178,9 @@ task Plan_Shards {
           batch=$(( (gb * 500 - 1000) * 10000000 / 35 / bpr )); [ "$batch" -ge 1000000 ] || batch=1000000
         fi
         echo "machine ~{machine_type}, BAM bytes per read ${bpr:-n/a}, batch_reads $batch" | tee batch_reads.txt
-        plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch --prefix shard_
+        plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch ~{"--batch-bases " + batch_bases} --prefix shard_
         # calibration range: the first interval of a cut at calibration_reads
-        plan_buckets.py --files files.tsv --target-reads ~{calibration_reads} --batch-reads $batch --prefix calib_
+        plan_buckets.py --files files.tsv --target-reads ~{calibration_reads} --batch-reads $batch ~{"--batch-bases " + batch_bases} --prefix calib_
     >>>
 
     output {
