@@ -33,9 +33,12 @@ workflow PreAlignmentCollapse {
         Int target_records_per_group = 6000000 # records per alignment / CUDLL group (a shard above it is its own group)
         String extra_collapse_args = ""
 
-        String machine_type = "c3d-highcpu-8" # 16 GB; fallback c3d-highcpu-16 (threads follow the machine's vCPUs)
+        String machine_type = "c3d-highcpu-8" # 16 GB; base machine of every collapse shard (threads follow the machine's vCPUs)
+        # shards whose predicted peak RAM does not fit machine_type get the smallest of these that fits (keep the vCPU count: the RAM model
+        # was measured at 8 threads); [] = machine_type for every shard. Needs precollapse >= 0.3.7 (largest-batch columns in the plan)
+        Array[String] larger_machine_types = ["c3d-standard-8", "c3d-highmem-8"]
         Int preemptible = 3
-        String docker                       # precollapse >= 0.3.2: GCS range reads retried, token refreshed
+        String docker                       # precollapse >= 0.3.7: bounded GCS range reads, bases-aware plan, per-shard machine (>= 0.3.2 runs, base machine only)
     }
 
     Array[File] bams = flatten(step1_bams)
@@ -50,6 +53,7 @@ workflow PreAlignmentCollapse {
             batch_reads = batch_reads,
             batch_bases = batch_bases,
             machine_type = machine_type,
+            larger_machine_types = larger_machine_types,
             docker = docker
     }
 
@@ -63,7 +67,7 @@ workflow PreAlignmentCollapse {
                 write_tie_tables = true,
                 ref_end_tol = ref_end_tol,
                 extra_args = extra_collapse_args,
-                machine_type = machine_type,
+                machine_type = Plan_Shards.calibration_machine,
                 preemptible = preemptible,
                 docker = docker
         }
@@ -81,7 +85,7 @@ workflow PreAlignmentCollapse {
                 tie_tables_in = tables_used,
                 ref_end_tol = ref_end_tol,
                 extra_args = extra_collapse_args,
-                machine_type = machine_type,
+                machine_type = Plan_Shards.shard_machines[i],
                 preemptible = preemptible,
                 docker = docker
         }
@@ -112,6 +116,7 @@ workflow PreAlignmentCollapse {
         File group_plan = Group_Shards.summary
         Array[File] collapse_stats = Collapse_Shard.log
         File shard_plan = Plan_Shards.summary
+        File shard_machine_plan = Plan_Shards.machine_plan # per shard: largest batch, predicted peak RAM, machine
         File? tie_tables = tables_used # the calibration's or tie_tables_file
         File? error_profile = calibration.profile
         # SAM @CO lines (priming=, output_orient=) for the aligned records BAM: minimap2 headerLines input
@@ -128,6 +133,7 @@ task Plan_Shards {
         Int? batch_reads
         Int? batch_bases
         String machine_type
+        Array[String] larger_machine_types
         String docker
     }
 
@@ -166,6 +172,8 @@ task Plan_Shards {
         }
         fetch_list ~{write_lines(bucket_indexes)} bkt > bkt.list
         paste ~{write_lines(bams)} bkt.list > files.tsv
+        bpr=$(xargs cat < bkt.list | awk -F '\t' '!/^#/ && $1 != "bucket" {b += $3; r += $4} END {printf "%.0f", r ? b / r : 0}')
+        [ "$bpr" -gt 0 ] || { echo "no reads in the bucket indexes" >&2; exit 1; }
         batch=~{if defined(batch_reads) then select_first([batch_reads]) else -1}
         if [ "$batch" -lt 0 ]; then
           # half the collapse machine's RAM, 1 GB kept back, 3.5 GB per GB of step-1 BAM (measured peaks: SBX 0.55 GB per M reads at
@@ -173,14 +181,45 @@ task Plan_Shards {
           mt=~{machine_type}; v=${mt##*-}
           case "$mt" in *-highcpu-*) gb=$((v * 2)) ;; *-standard-*) gb=$((v * 4)) ;; *-highmem-*) gb=$((v * 8)) ;; *) gb=0 ;; esac
           if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$gb" -eq 0 ]; then echo "cannot derive RAM from machine type $mt: set batch_reads" >&2; exit 1; fi
-          bpr=$(xargs cat < bkt.list | awk -F '\t' '!/^#/ && $1 != "bucket" {b += $3; r += $4} END {printf "%.0f", r ? b / r : 0}')
-          [ "$bpr" -gt 0 ] || { echo "no reads in the bucket indexes" >&2; exit 1; }
           batch=$(( (gb * 500 - 1000) * 10000000 / 35 / bpr )); [ "$batch" -ge 1000000 ] || batch=1000000
         fi
         echo "machine ~{machine_type}, BAM bytes per read ${bpr:-n/a}, batch_reads $batch" | tee batch_reads.txt
         plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch ~{"--batch-bases " + batch_bases} --prefix shard_
         # calibration range: the first interval of a cut at calibration_reads
         plan_buckets.py --files files.tsv --target-reads ~{calibration_reads} --batch-reads $batch ~{"--batch-bases " + batch_bases} --prefix calib_
+        # collapse machine per shard: predicted peak RAM of its largest batch (loaded one at a time), measured at 8 threads on 2,258 SBX
+        # shards + PacBio outcomes (SBX_preprocess_dec2026 analysis/collapse_memory_model): with bases (version-2 step-1 indexes)
+        # 1.94 + 1.27 GiB per Gbase; else max(1.73 + 0.52 GiB per M reads, 1.46 + 3.10 GiB per GB of BAM at the library's mean bytes
+        # per read). Envelope x 1.08 + 0.5 GiB; smallest machine whose RAM covers it. Plans without largest-batch columns (precollapse
+        # < 0.3.7) keep machine_type everywhere.
+        python3 - "~{machine_type}" "$bpr" ~{sep=" " larger_machine_types} <<'PY'
+        import csv, sys
+        base, bpr, larger = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+        def gib(mt): # usable GiB of the machine's nominal GB (c3d-highcpu-8: 16 GB -> 15.62 GiB visible)
+            fam, _, v = mt.rpartition("-")
+            per = next((g for k, g in (("highcpu", 2), ("standard", 4), ("highmem", 8)) if fam.endswith(k)), 0)
+            if not per or not v.isdigit(): sys.exit(f"cannot derive RAM from machine type {mt}")
+            return int(v) * per * 0.976
+        cands = [base] + sorted((m for m in larger if gib(m) > gib(base)), key=gib)
+        for prefix in ("shard_", "calib_"):
+            rows = list(csv.DictReader(open(f"{prefix}summary.tsv"), delimiter="\t"))
+            have = bool(rows) and "max_batch_reads" in rows[0]
+            if not have and len(cands) > 1: print(f"warning: {prefix}summary.tsv has no largest-batch columns (precollapse < 0.3.7): {base} for every shard", file=sys.stderr)
+            with open(f"{prefix}machines.txt", "w") as o, open(f"{prefix}machines.tsv", "w") as t:
+                t.write("shard\tmax_batch_reads\tmax_batch_bases\tpredicted_gib\tenvelope_gib\tmachine\n")
+                for r in rows:
+                    m, pred, env = base, "NA", "NA"
+                    if have:
+                        mr, b = int(r["max_batch_reads"]) / 1e6, r["max_batch_bases"]
+                        pred = 1.94 + 1.27 * int(b) / 1e9 if b not in ("", "NA") else max(1.73 + 0.5195 * mr, 1.456 + 3.095 * mr * bpr / 1e3)
+                        env = pred * 1.08 + 0.5
+                        m = next((c for c in cands if gib(c) >= env), cands[-1])
+                        if gib(m) < env: print(f"warning: {prefix}{r['shard']}: {env:.1f} GiB needed, more than {m} ({gib(m):.1f} GiB)", file=sys.stderr)
+                        pred, env = f"{pred:.2f}", f"{env:.2f}"
+                    o.write(m + "\n"); t.write(f"{r['shard']}\t{r.get('max_batch_reads', 'NA')}\t{r.get('max_batch_bases', 'NA')}\t{pred}\t{env}\t{m}\n")
+            ms = [l.split("\t")[-1].strip() for l in open(f"{prefix}machines.tsv")][1:]
+            print(f"{prefix}: " + ", ".join(f"{ms.count(c)} x {c}" for c in cands if ms.count(c)), file=sys.stderr)
+        PY
     >>>
 
     output {
@@ -188,6 +227,9 @@ task Plan_Shards {
         Array[File] manifests = glob("shard_[0-9][0-9][0-9][0-9].tsv")
         File summary = "shard_summary.tsv"
         File calibration_manifest = "calib_0001.tsv"
+        Array[String] shard_machines = read_lines("shard_machines.txt") # collapse machine per shard (manifest order)
+        String calibration_machine = read_lines("calib_machines.txt")[0]
+        File machine_plan = "shard_machines.tsv"
     }
 
     runtime {
