@@ -168,7 +168,7 @@ workflow CUDLL_scattered {
         Array[File]  CUDLL_pass1_only_bam      = flatten(CudllGroups.pass1_bams)
         Array[File]  CUDLL_pass1_only_bai      = flatten(CudllGroups.pass1_bais)
         Array[File]  CUDLL_fusion_umi_tables   = flatten(CudllGroups.fusion_umi_tables)
-        Int    CUDLL_total_reads               = read_int(select_first([MergeFinalBams.read_count_txt, CudllGroups.read_count_txt[0]]))
+        Float  CUDLL_total_reads               = read_float(select_first([MergeFinalBams.read_count_txt, CudllGroups.read_count_txt[0]])) # Float: molecules can pass 2^31 too
         File?  CUDLL_calibration               = calibration
     }
 }
