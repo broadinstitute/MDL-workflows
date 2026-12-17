@@ -488,10 +488,12 @@ task CudllGroups {
                 | cudll_cross_locus -i - -o - -t "$T" $P2_ARGS $fus $P2_EXTRA 2> "$g.3_cross_locus.log" \
                 | samtools sort --no-PG $lvl -@ 2 -T "$g.s6" $idx -o "$out" - 2>> "$g.3_cross_locus.log"
             rm -f "$g.nm.bam" "$g.mi.bam"
-            # Molecules: the BAM also has records for supplementary pieces of chimeras (DC = DS); count the others. Raw reads: sum of
-            # DC - DS (DS = part of DC that entered through supplementary alignments, so a split read counts once; DC 1 when absent).
-            samtools view --keep-tag DC,DS -F 0x904 "$g.final.bam" \
-                | awk -F'\t' '{d=1; e=0; for(i=12;i<=NF;i++){t=substr($i,1,5); if(t=="DC:i:") d=substr($i,6)+0; else if(t=="DS:i:") e=substr($i,6)+0} if(!e || d>e) n++; s+=d-e} END{printf "%.0f %.0f\n", n, s}' > "$g.count"
+            # Molecules: records without flag 0x800 (CUDLL >= 0.13.0 flags the non-primary pieces of a linked chimeric molecule) that
+            # hold primary alignments (a supplementary piece without a linked primary has DC = DS). Raw reads: sum of DC - DS over ALL
+            # records, 0x800 pieces included (DS = part of DC that entered through supplementary alignments, so a split read counts once;
+            # DC 1 when absent). Before 0.13.0 no record has 0x800, so the counts are those of the old -F 0x904 rule.
+            samtools view --keep-tag DC,DS -F 0x104 "$g.final.bam" \
+                | awk -F'\t' '{d=1; e=0; for(i=12;i<=NF;i++){t=substr($i,1,5); if(t=="DC:i:") d=substr($i,6)+0; else if(t=="DS:i:") e=substr($i,6)+0} if(int($2/2048)%2==0 && (!e || d>e)) n++; s+=d-e} END{printf "%.0f %.0f\n", n, s}' > "$g.count"
             echo "[group] $name pass1_nonmito_s=$((s1 - s)) pass1_mito_s=$((s2 - s1)) pass2_s=$((SECONDS - s2))" > "$g.time"
         }
         export -f run_group

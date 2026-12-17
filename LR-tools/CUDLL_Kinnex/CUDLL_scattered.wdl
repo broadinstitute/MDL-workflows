@@ -593,11 +593,12 @@ task MergeFinalBams {
         fi
 
         if [ "~{count_reads}" = "true" ]; then
-            # Molecules: the final BAM also has records for supplementary pieces of chimeras (DC = DS); count the others.
-            # Raw reads: sum of DC - DS over all records (DS = part of DC that entered through supplementary alignments, so a split
-            # read counts once; DC 1 when absent).
-            samtools view -@ 4 --keep-tag DC,DS -F 0x904 "~{output_name}" \
-                | awk -F'\t' '{d=1; e=0; for(i=12;i<=NF;i++){t=substr($i,1,5); if(t=="DC:i:") d=substr($i,6)+0; else if(t=="DS:i:") e=substr($i,6)+0} if(!e || d>e) n++; s+=d-e} END{print n+0 > "read_count.txt"; print s+0 > "raw_read_count.txt"}'
+            # Molecules: records without flag 0x800 (CUDLL >= 0.13.0 flags the non-primary pieces of a linked chimeric molecule) that
+            # hold primary alignments (a supplementary piece without a linked primary has DC = DS). Raw reads: sum of DC - DS over ALL
+            # records, 0x800 pieces included (DS = part of DC that entered through supplementary alignments, so a split read counts once;
+            # DC 1 when absent). Before 0.13.0 no record has 0x800, so the counts are those of the old -F 0x904 rule.
+            samtools view -@ 4 --keep-tag DC,DS -F 0x104 "~{output_name}" \
+                | awk -F'\t' '{d=1; e=0; for(i=12;i<=NF;i++){t=substr($i,1,5); if(t=="DC:i:") d=substr($i,6)+0; else if(t=="DS:i:") e=substr($i,6)+0} if(int($2/2048)%2==0 && (!e || d>e)) n++; s+=d-e} END{print n+0 > "read_count.txt"; print s+0 > "raw_read_count.txt"}'
         fi
     >>>
 
