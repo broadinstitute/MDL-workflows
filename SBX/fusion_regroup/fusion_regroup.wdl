@@ -1,7 +1,8 @@
 version 1.0
 
 # Chimeric molecules for CTAT-LR-fusion as collapse records. Alternative to CTAT-LR-fusion on CUDLL's supplementary-alignment
-# reads (CUDLL_supplementary_bam -> BamToFastq), which stays as it is so both can be compared.
+# reads (CUDLL_scattered: CUDLL_non_deduplicated_supplementary_bam = the input reads, or CUDLL_deduplicated_corrected_supplementary_bam
+# = CUDLL's finished records, CUDLL >= 0.13.0 -> BamToFastq), which stay as they are so all can be compared.
 # Per CUDLL shard: CUDLL's fusion UMI table lists the chimeric molecules of the final BAM (SA, DC > DS) with their pass-1 UMIs;
 # collapse --regroup collapses only those reads of the shard's input BAM, each under its molecule's UB, and splits off chimeric
 # reads that the molecule's other reads contradict (likely template-switch / RT-PCR chimeras): dropped, or with keep_split written

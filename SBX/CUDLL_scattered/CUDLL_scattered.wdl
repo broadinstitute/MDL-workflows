@@ -17,7 +17,14 @@ workflow CUDLL_scattered {
         String preset
         String? tags
         Boolean no_consensus = false
-        Boolean emit_supplementary_alignments = true
+        # Reads with supplementary alignments, for fusion callers (CTAT-LR-fusion: samtools fastq -F 0x900):
+        # - non_deduplicated_supplementary: the INPUT reads with an SA tag or 0x800, as they come (pass 1 --sa-read-bam), every copy of
+        #   every read of a chimeric molecule;
+        # - deduplicated_corrected_supplementary: the FINISHED records with an SA tag or 0x800 after CUDLL's dedup and chimera resolution
+        #   (pass 2 --sa-read-bam, CUDLL >= 0.13.0): one record per molecule (linked pieces as a split alignment, the 0x800 pieces hard-
+        #   clipped), artefact and fold-back SA removed. Off by default (older images do not have the pass-2 option).
+        Boolean emit_non_deduplicated_supplementary = true
+        Boolean emit_deduplicated_corrected_supplementary = false
         # Per group, in the order of input_bams: the pass-1 BAM (non-mito + mito, coordinate-sorted, indexed; CUDLL_pass1_only_bam) and the
         # pass-2 BAM (indexed; CUDLL_pass2_shards_bam). Off by default: the merged BAM holds the pass-2 records of every group.
         Boolean emit_consensus_sorted = false
@@ -121,7 +128,8 @@ workflow CUDLL_scattered {
                 umi_allow_indel = cross_locus_umi_allow_indel,
                 emit_fusion_umi_table = emit_fusion_umi_tables,
                 cross_locus_extra_args = cross_locus_extra_args,
-                emit_supplementary_alignments = emit_supplementary_alignments,
+                emit_non_deduplicated_supplementary = emit_non_deduplicated_supplementary,
+                emit_deduplicated_corrected_supplementary = emit_deduplicated_corrected_supplementary,
                 emit_consensus_sorted = emit_consensus_sorted,
                 emit_group_bams = emit_group_bams,
                 prune_pg_header = prune_pg_header_merge_final_bams,
@@ -134,7 +142,7 @@ workflow CUDLL_scattered {
         }
     }
 
-    # Several tasks: one merge of their BAMs (coordinate order) and one of their supplementary BAMs; the counts are the tasks' sums.
+    # Several tasks: one merge of their BAMs (coordinate order) and one of each kind of supplementary BAM; the counts are the tasks' sums.
     if (n_tasks > 1) {
         call MergeFinalBams {
             input:
@@ -144,12 +152,20 @@ workflow CUDLL_scattered {
                 raw_read_count_files = CudllGroups.raw_read_count_txt,
                 output_name = sample_name + ".CUDLL.bam"
         }
-        if (emit_supplementary_alignments) {
-            call MergeFinalBams as MergeSupplementaryBams {
+        if (emit_non_deduplicated_supplementary) {
+            call MergeFinalBams as MergeNonDedupSupplementaryBams {
                 input:
-                    bams = select_all(CudllGroups.supplementary_bam),
+                    bams = select_all(CudllGroups.non_deduplicated_supplementary_bam),
                     prune_pg_header = prune_pg_header_merge_final_bams,
-                    output_name = sample_name + ".supplementary_alignments.merged.bam"
+                    output_name = sample_name + ".non_deduplicated_supplementary.bam"
+            }
+        }
+        if (emit_deduplicated_corrected_supplementary) {
+            call MergeFinalBams as MergeDedupCorrectedSupplementaryBams {
+                input:
+                    bams = select_all(CudllGroups.deduplicated_corrected_supplementary_bam),
+                    prune_pg_header = prune_pg_header_merge_final_bams,
+                    output_name = sample_name + ".deduplicated_corrected_supplementary.bam"
             }
         }
     }
@@ -159,8 +175,10 @@ workflow CUDLL_scattered {
         File   CUDLL_bai                       = select_first([MergeFinalBams.merged_bai, CudllGroups.merged_bai[0]])
         # Raw reads behind the molecules (sum of DC - DS); CUDLL_total_reads below = molecules
         Float  CUDLL_total_raw_reads           = read_float(select_first([MergeFinalBams.raw_read_count_txt, CudllGroups.raw_read_count_txt[0]])) # Float: sums pass 2^31 (Cromwell Int is 32-bit)
-        File?  CUDLL_supplementary_bam         = if n_tasks > 1 then MergeSupplementaryBams.merged_bam else CudllGroups.supplementary_bam[0]
-        File?  CUDLL_supplementary_bai         = if n_tasks > 1 then MergeSupplementaryBams.merged_bai else CudllGroups.supplementary_bai[0]
+        File?  CUDLL_non_deduplicated_supplementary_bam          = if n_tasks > 1 then MergeNonDedupSupplementaryBams.merged_bam else CudllGroups.non_deduplicated_supplementary_bam[0]
+        File?  CUDLL_non_deduplicated_supplementary_bai          = if n_tasks > 1 then MergeNonDedupSupplementaryBams.merged_bai else CudllGroups.non_deduplicated_supplementary_bai[0]
+        File?  CUDLL_deduplicated_corrected_supplementary_bam    = if n_tasks > 1 then MergeDedupCorrectedSupplementaryBams.merged_bam else CudllGroups.deduplicated_corrected_supplementary_bam[0]
+        File?  CUDLL_deduplicated_corrected_supplementary_bai    = if n_tasks > 1 then MergeDedupCorrectedSupplementaryBams.merged_bai else CudllGroups.deduplicated_corrected_supplementary_bai[0]
         # Per group, in the order of input_bams: pass-2 BAMs (emit_group_bams), pass-1 BAMs (emit_consensus_sorted), fusion UMI tables
         # (emit_fusion_umi_tables); empty when off.
         Array[File]  CUDLL_pass2_shards_bam    = flatten(CudllGroups.group_bams)
@@ -333,7 +351,8 @@ task CudllGroups {
         Boolean umi_allow_indel = false
         Boolean emit_fusion_umi_table = false
         String? cross_locus_extra_args
-        Boolean emit_supplementary_alignments
+        Boolean emit_non_deduplicated_supplementary
+        Boolean emit_deduplicated_corrected_supplementary = false
         Boolean emit_consensus_sorted
         Boolean emit_group_bams = false
         Boolean prune_pg_header = false
@@ -457,14 +476,15 @@ task CudllGroups {
         export BC="~{barcode_tag}" MITO="~{mitochondrial_contig_name}" T="~{threads_per_group}"
         export P1_ARGS="~{'-r ' + reference_fasta} ~{pass1_args} ~{'--calib ' + calibration}" P1_EXTRA="~{select_first([local_overlap_extra_args, ''])}"
         export P2_ARGS="~{pass2_args} --identity ~{identity}" P2_EXTRA="~{select_first([cross_locus_extra_args, ''])}"
-        export SUPP="~{emit_supplementary_alignments}" FUSION="~{emit_fusion_umi_table}" PASS1_OUT="~{emit_consensus_sorted}" GROUP_OUT="~{emit_group_bams}"
+        export SUPP="~{emit_non_deduplicated_supplementary}" DSUPP="~{emit_deduplicated_corrected_supplementary}" FUSION="~{emit_fusion_umi_table}" PASS1_OUT="~{emit_consensus_sorted}" GROUP_OUT="~{emit_group_bams}"
 
         run_group() {
             set -euo pipefail
-            local i=$1 name=$2 g s nm_supp="" mi_supp="" fus="" lvl="-l 1" idx="" out chroms
+            local i=$1 name=$2 g s nm_supp="" mi_supp="" p2_supp="" fus="" lvl="-l 1" idx="" out chroms
             g=$(printf 'g%05d' "$i"); s=$SECONDS; out="$g.final.bam"
             [ -e "$g.in.bam.bai" ] || samtools index -@ "$T" "$g.in.bam"
             if [ "$SUPP" = true ]; then nm_supp="--sa-read-bam $g.nm.supp.bam"; mi_supp="--sa-read-bam $g.mi.supp.bam"; fi
+            if [ "$DSUPP" = true ]; then p2_supp="--sa-read-bam $g.p2.supp.bam"; fi   # finished records with SA / 0x800 (CUDLL >= 0.13.0)
             if [ "$FUSION" = true ]; then fus="--fusion-umi-table $g.$name.fusion_umis.tsv.gz"; fi
             if [ "$GROUP_OUT" = true ]; then lvl=""; idx="--write-index"; out="$g.final.bam##idx##$g.final.bam.bai"; fi
             chroms=$(samtools view -H "$g.in.bam" | awk -v m="$MITO" '$1 == "@SQ" { for (i = 2; i <= NF; ++i) if ($i ~ /^SN:/) { c = substr($i, 4); if (c != m) o = (o == "" ? c : o " " c); break } } END { print o }')
@@ -485,8 +505,11 @@ task CudllGroups {
             fi
             local s2=$SECONDS
             samtools merge --no-PG -u -t "$BC" -o - "$g.nm.bam" "$g.mi.bam" \
-                | cudll_cross_locus -i - -o - -t "$T" $P2_ARGS $fus $P2_EXTRA 2> "$g.3_cross_locus.log" \
+                | cudll_cross_locus -i - -o - -t "$T" $P2_ARGS $p2_supp $fus $P2_EXTRA 2> "$g.3_cross_locus.log" \
                 | samtools sort --no-PG $lvl -@ 2 -T "$g.s6" $idx -o "$out" - 2>> "$g.3_cross_locus.log"
+            if [ "$DSUPP" = true ]; then   # written in cell order: coordinate order for the merge
+                samtools sort --no-PG -l 1 -@ 2 -T "$g.s7" -o "$g.p2.supp.sorted.bam" "$g.p2.supp.bam" 2>> "$g.3_cross_locus.log" && mv "$g.p2.supp.sorted.bam" "$g.p2.supp.bam"
+            fi
             rm -f "$g.nm.bam" "$g.mi.bam"
             # Molecules: records without flag 0x800 (CUDLL >= 0.13.0 flags the non-primary pieces of a linked chimeric molecule) that
             # hold primary alignments (a supplementary piece without a linked primary has DC = DS). Raw reads: sum of DC - DS over ALL
@@ -523,7 +546,12 @@ task CudllGroups {
         if [ "$SUPP" = true ]; then
             ls g?????.nm.supp.bam g?????.mi.supp.bam > supp_list.txt
             samtools merge --no-PG --write-index -p -@ ~{effective_cpu} $(header_arg g00001.nm.supp.bam header_supp.sam) -b supp_list.txt \
-                -o "~{output_prefix}.supplementary_alignments.merged.bam##idx##~{output_prefix}.supplementary_alignments.merged.bam.bai"
+                -o "~{output_prefix}.non_deduplicated_supplementary.bam##idx##~{output_prefix}.non_deduplicated_supplementary.bam.bai"
+        fi
+        if [ "$DSUPP" = true ]; then
+            ls g?????.p2.supp.bam > dsupp_list.txt
+            samtools merge --no-PG --write-index -p -@ ~{effective_cpu} $(header_arg g00001.p2.supp.bam header_dsupp.sam) -b dsupp_list.txt \
+                -o "~{output_prefix}.deduplicated_corrected_supplementary.bam##idx##~{output_prefix}.deduplicated_corrected_supplementary.bam.bai"
         fi
         cat g?????.count | awk '{n += $1; s += $2} END {printf "%.0f\n", n > "read_count.txt"; printf "%.0f\n", s > "raw_read_count.txt"}'
 
@@ -545,8 +573,10 @@ task CudllGroups {
     output {
         File merged_bam = "~{output_prefix}.CUDLL.bam"
         File merged_bai = "~{output_prefix}.CUDLL.bam.bai"
-        File? supplementary_bam = "~{output_prefix}.supplementary_alignments.merged.bam"
-        File? supplementary_bai = "~{output_prefix}.supplementary_alignments.merged.bam.bai"
+        File? non_deduplicated_supplementary_bam = "~{output_prefix}.non_deduplicated_supplementary.bam"
+        File? non_deduplicated_supplementary_bai = "~{output_prefix}.non_deduplicated_supplementary.bam.bai"
+        File? deduplicated_corrected_supplementary_bam = "~{output_prefix}.deduplicated_corrected_supplementary.bam"
+        File? deduplicated_corrected_supplementary_bai = "~{output_prefix}.deduplicated_corrected_supplementary.bam.bai"
         File read_count_txt = "read_count.txt"
         File raw_read_count_txt = "raw_read_count.txt"
         # globs, not read_lines(): GCP Batch does not delocalize File outputs named only through read_lines

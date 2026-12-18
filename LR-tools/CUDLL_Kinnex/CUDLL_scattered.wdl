@@ -15,7 +15,14 @@ workflow CUDLL_scattered {
         String? tags
         Boolean no_consensus = false
         Boolean umi_allow_indel = false
-        Boolean emit_supplementary_alignments = true
+        # Reads with supplementary alignments, for fusion callers (CTAT-LR-fusion: samtools fastq -F 0x900):
+        # - non_deduplicated_supplementary: the INPUT reads with an SA tag or 0x800, as they come (pass 1 --sa-read-bam), every copy of
+        #   every read of a chimeric molecule;
+        # - deduplicated_corrected_supplementary: the FINISHED records with an SA tag or 0x800 after CUDLL's dedup and chimera resolution
+        #   (pass 2 --sa-read-bam, CUDLL >= 0.13.0): one record per molecule (linked pieces as a split alignment, the 0x800 pieces hard-
+        #   clipped), artefact and fold-back SA removed. Off by default (older images do not have the pass-2 option).
+        Boolean emit_non_deduplicated_supplementary = true
+        Boolean emit_deduplicated_corrected_supplementary = false
         Boolean emit_consensus_sorted = false
         Boolean prune_pg_header_merge_final_bams = false
         String mitochondrial_contig_name = "chrM"
@@ -61,7 +68,7 @@ workflow CUDLL_scattered {
                 tags = tags,
                 no_consensus = no_consensus,
                 umi_allow_indel = umi_allow_indel,
-                emit_supplementary_alignments = emit_supplementary_alignments,
+                emit_non_deduplicated_supplementary = emit_non_deduplicated_supplementary,
                 emit_consensus_sorted = emit_consensus_sorted,
                 mitochondrial_only = false,
                 mitochondrial_contig_name = mitochondrial_contig_name,
@@ -83,7 +90,7 @@ workflow CUDLL_scattered {
                 tags = tags,
                 no_consensus = no_consensus,
                 umi_allow_indel = umi_allow_indel,
-                emit_supplementary_alignments = emit_supplementary_alignments,
+                emit_non_deduplicated_supplementary = emit_non_deduplicated_supplementary,
                 emit_consensus_sorted = emit_consensus_sorted,
                 mitochondrial_only = true,
                 mitochondrial_contig_name = mitochondrial_contig_name,
@@ -116,6 +123,7 @@ workflow CUDLL_scattered {
                 umi_tag = umi_tag,
                 identity = identity,
                 umi_allow_indel = umi_allow_indel,
+                emit_deduplicated_corrected_supplementary = emit_deduplicated_corrected_supplementary,
                 cpu = cpu,
                 memory_gb = memory_gb,
                 docker_image = docker_image_cudll
@@ -131,26 +139,36 @@ workflow CUDLL_scattered {
     }
 
     # Supplementary BAMs: non-mito sorted by construction; mito branch sorts explicitly before merge.
-    if (emit_supplementary_alignments) {
+    if (emit_non_deduplicated_supplementary) {
         Array[File] supplementary_bams_filtered = flatten([
             select_all(LocalOverlapNonMito.supplementary_alignments_bam),
             select_all(LocalOverlapMito.supplementary_alignments_bam)
         ])
         if (length(supplementary_bams_filtered) > 0) {
-            call MergeFinalBams as MergeSupplementaryBams {
+            call MergeFinalBams as MergeNonDedupSupplementaryBams {
                 input:
                     bams = supplementary_bams_filtered,
                     prune_pg_header = prune_pg_header_merge_final_bams,
-                    output_name = sample_name + ".supplementary_alignments.merged.bam"
+                    output_name = sample_name + ".non_deduplicated_supplementary.bam"
             }
+        }
+    }
+    if (emit_deduplicated_corrected_supplementary) {
+        call MergeFinalBams as MergeDedupCorrectedSupplementaryBams {
+            input:
+                bams = select_all(CrossLocus.deduplicated_corrected_supplementary_bam),
+                prune_pg_header = prune_pg_header_merge_final_bams,
+                output_name = sample_name + ".deduplicated_corrected_supplementary.bam"
         }
     }
 
     output {
         File   CUDLL_bam                       = MergeFinalBams.merged_bam
         File   CUDLL_bai                       = MergeFinalBams.merged_bai
-        File?  CUDLL_supplementary_bam         = MergeSupplementaryBams.merged_bam
-        File?  CUDLL_supplementary_bai         = MergeSupplementaryBams.merged_bai
+        File?  CUDLL_non_deduplicated_supplementary_bam          = MergeNonDedupSupplementaryBams.merged_bam
+        File?  CUDLL_non_deduplicated_supplementary_bai          = MergeNonDedupSupplementaryBams.merged_bai
+        File?  CUDLL_deduplicated_corrected_supplementary_bam    = MergeDedupCorrectedSupplementaryBams.merged_bam
+        File?  CUDLL_deduplicated_corrected_supplementary_bai    = MergeDedupCorrectedSupplementaryBams.merged_bai
         Array[File]  CUDLL_pass2_shards_bam    = CrossLocus.final_bam
         Array[File]  CUDLL_pass2_shards_bai    = CrossLocus.final_bai
         Array[File?] CUDLL_pass1_only_bam      = MergeShardConsensusSortedBams.merged_bam
@@ -201,7 +219,7 @@ task LocalOverlap {
         String? tags
         Boolean no_consensus
         Boolean umi_allow_indel = false
-        Boolean emit_supplementary_alignments
+        Boolean emit_non_deduplicated_supplementary
         Boolean emit_consensus_sorted
         Boolean mitochondrial_only = false
         String mitochondrial_contig_name = "chrM"
@@ -249,7 +267,7 @@ task LocalOverlap {
 
     String tags_arg = if defined(tags) then "--tags " + tags else ""
     String supplementary_alignments_bam_path = output_prefix + ".supplementary_alignments.bam"
-    String supplementary_alignments_arg = if emit_supplementary_alignments then "--sa-read-bam " + supplementary_alignments_bam_path else ""
+    String supplementary_alignments_arg = if emit_non_deduplicated_supplementary then "--sa-read-bam " + supplementary_alignments_bam_path else ""
     String umi_flag = if umi_allow_indel then "--umi-allow-indel" else "--umi-hamming-only"
     # Peak is the CB-sort merge: input + temp shards (level 1, CB-scattered, ~1.8x input observed) + output (>= input).
     Int disk_gb = ceil(size(input_bam, "GB") * 5) + 20
@@ -332,7 +350,7 @@ task LocalOverlap {
                 -o "~{output_prefix}.consensus.bam" -
         fi
 
-        if [ "~{emit_supplementary_alignments}" = "true" ] && [ "~{mitochondrial_only}" = "true" ]; then
+        if [ "~{emit_non_deduplicated_supplementary}" = "true" ] && [ "~{mitochondrial_only}" = "true" ]; then
             samtools sort --no-PG -@ 4 \
             -o "~{output_prefix}.supplementary_alignments.sorted.bam" \
             "~{supplementary_alignments_bam_path}"
@@ -453,6 +471,7 @@ task CrossLocus {
         String umi_tag
         Float identity
         Boolean umi_allow_indel = false
+        Boolean emit_deduplicated_corrected_supplementary = false
 
         Int? cpu
         Int? memory_gb
@@ -509,15 +528,21 @@ task CrossLocus {
             --umi ~{umi_tag} \
             --identity ~{identity} \
             ~{umi_flag} \
-            --rank-by-aligned-bases | \
+            --rank-by-aligned-bases \
+            ~{if emit_deduplicated_corrected_supplementary then "--sa-read-bam " + output_prefix + ".dcsupp.unsorted.bam" else ""} | \
             samtools sort --no-PG --write-index -@ 4 \
             -o "~{output_prefix}.consensus.homology_dedup.sorted.bam##idx##~{output_prefix}.consensus.homology_dedup.sorted.bam.bai" \
             -
+        if [ "~{emit_deduplicated_corrected_supplementary}" = "true" ]; then   # written in cell order (CUDLL >= 0.13.0): coordinate order for the merge
+            samtools sort --no-PG -@ 4 -o "~{output_prefix}.deduplicated_corrected_supplementary.bam" "~{output_prefix}.dcsupp.unsorted.bam"
+            rm -f "~{output_prefix}.dcsupp.unsorted.bam"
+        fi
     >>>
 
     output {
         File final_bam = "~{output_prefix}.consensus.homology_dedup.sorted.bam"
         File final_bai = "~{output_prefix}.consensus.homology_dedup.sorted.bam.bai"
+        File? deduplicated_corrected_supplementary_bam = "~{output_prefix}.deduplicated_corrected_supplementary.bam"
     }
 
     # GCP Batch rejects predefinedMachineType + explicit cpu/memory together; omit them.

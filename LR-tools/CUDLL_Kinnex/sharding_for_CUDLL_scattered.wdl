@@ -40,7 +40,8 @@ workflow sharding_for_CUDLL_scattered {
         String? tags
         Boolean no_consensus = false
         Boolean umi_allow_indel = false
-        Boolean emit_supplementary_alignments = true
+        Boolean emit_non_deduplicated_supplementary = true          # input reads with SA (pass 1), as they come
+        Boolean emit_deduplicated_corrected_supplementary = false   # finished records with SA (pass 2, CUDLL >= 0.13.0)
         Boolean emit_consensus_sorted = false
         Boolean prune_pg_header_merge_final_bams = false
         String mitochondrial_contig_name = "chrM"
@@ -92,7 +93,8 @@ workflow sharding_for_CUDLL_scattered {
             tags = tags,
             no_consensus = no_consensus,
             umi_allow_indel = umi_allow_indel,
-            emit_supplementary_alignments = emit_supplementary_alignments,
+            emit_non_deduplicated_supplementary = emit_non_deduplicated_supplementary,
+            emit_deduplicated_corrected_supplementary = emit_deduplicated_corrected_supplementary,
             emit_consensus_sorted = emit_consensus_sorted,
             prune_pg_header_merge_final_bams = prune_pg_header_merge_final_bams,
             mitochondrial_contig_name = mitochondrial_contig_name,
@@ -115,8 +117,10 @@ workflow sharding_for_CUDLL_scattered {
         # step 3
         File CUDLL_bam = CUDLL.CUDLL_bam
         File CUDLL_bai = CUDLL.CUDLL_bai
-        File? CUDLL_supplementary_bam = CUDLL.CUDLL_supplementary_bam
-        File? CUDLL_supplementary_bai = CUDLL.CUDLL_supplementary_bai
+        File? CUDLL_non_deduplicated_supplementary_bam = CUDLL.CUDLL_non_deduplicated_supplementary_bam
+        File? CUDLL_non_deduplicated_supplementary_bai = CUDLL.CUDLL_non_deduplicated_supplementary_bai
+        File? CUDLL_deduplicated_corrected_supplementary_bam = CUDLL.CUDLL_deduplicated_corrected_supplementary_bam
+        File? CUDLL_deduplicated_corrected_supplementary_bai = CUDLL.CUDLL_deduplicated_corrected_supplementary_bai
         Array[File] CUDLL_pass2_shards_bam = CUDLL.CUDLL_pass2_shards_bam
         Array[File] CUDLL_pass2_shards_bai = CUDLL.CUDLL_pass2_shards_bai
         Array[File?] CUDLL_pass1_only_bam = CUDLL.CUDLL_pass1_only_bam
