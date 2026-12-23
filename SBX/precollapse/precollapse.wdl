@@ -39,7 +39,7 @@ workflow PreAlignmentCollapse {
         Boolean calibrate = true             # tie tables from the families of the first calibration_reads reads (else the tables compiled into collapse)
         Int calibration_reads = 60000000     # collapse needs >= 100 M evaluated bases in families of >= 6 reads, else it writes the compiled tables
         File? tie_tables_file                # given: used by every shard, no calibration run
-        String? fallback_tie_tables          # path in the image: written by the calibration instead of the compiled (SBX) tables when its families hold < 100 M evaluated bases, and used by the shards when calibrate = false and no tie_tables_file. PacBio: "/opt/precollapse/tie_tables/pacbio_" + priming + ".tsv" (pacbio_5p.tsv / pacbio_3p.tsv; collapse refuses the other library type's file). precollapse >= 0.3.8
+        String platform = "sbx"              # sbx | pacbio (collapse --platform): the built-in tie tables, used when no tie_tables_file is given and calibration is off, and written by a calibration whose families hold < 100 M evaluated bases (sbx: one table; pacbio: 5p / 3p tables by priming). Not sbx: precollapse >= 0.3.8
         Int ref_end_tol = 2
         Int target_records_per_group = 6000000 # records per alignment / CUDLL group (a shard above it is its own group)
         String extra_collapse_args = ""
@@ -55,7 +55,7 @@ workflow PreAlignmentCollapse {
     Array[File] bams = if defined(cb_sorted_bam) then [select_first([cb_sorted_bam])] else flatten(step1_bams)
     Array[File] bucket_indexes = flatten(step1_bucket_indexes)
     Float slope = select_first([gib_per_gbase, if defined(cb_sorted_bam) then 2.8 else 1.27])
-    String tag_args = "--barcode " + barcode_tag + " --umi " + umi_tag
+    String tag_args = "--barcode " + barcode_tag + " --umi " + umi_tag + (if platform == "sbx" then "" else " --platform " + platform)
 
     call Plan_Shards {
         input:
@@ -85,7 +85,6 @@ workflow PreAlignmentCollapse {
                 priming = priming,
                 out_name = sample_name + ".calibration",
                 write_tie_tables = true,
-                fallback_tie_tables = fallback_tie_tables,
                 ref_end_tol = ref_end_tol,
                 extra_args = tag_args + " " + extra_collapse_args,
                 machine_type = Plan_Shards.calibration_machine,
@@ -104,7 +103,6 @@ workflow PreAlignmentCollapse {
                 priming = priming,
                 out_name = sample_name + ".shard" + (i + 1),
                 tie_tables_in = tables_used,
-                default_tie_tables = fallback_tie_tables,
                 ref_end_tol = ref_end_tol,
                 extra_args = tag_args + " " + extra_collapse_args,
                 machine_type = Plan_Shards.shard_machines[i],
@@ -370,9 +368,7 @@ task Collapse_Shard {
         String priming
         String out_name
         File? tie_tables_in
-        String? default_tie_tables  # path in the image, used when tie_tables_in is not given (fallback_tie_tables with calibrate = false)
         Boolean write_tie_tables = false
-        String? fallback_tie_tables # with write_tie_tables: path in the image (collapse --fallback-tie-tables)
         Int ref_end_tol
         String extra_args
         String machine_type
@@ -399,11 +395,11 @@ task Collapse_Shard {
         fi
         if [[ "~{write_tie_tables}" == true ]]; then
           collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
-            --write-tie-tables ~{out_name}.tie_tables.txt ~{"--fallback-tie-tables " + fallback_tie_tables} --profile-out ~{out_name}.profile.tsv -o /dev/null 2> ~{out_name}.log
+            --write-tie-tables ~{out_name}.tie_tables.txt --profile-out ~{out_name}.profile.tsv -o /dev/null 2> ~{out_name}.log
           : > ~{out_name}.fastq.gz
         else
           collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
-            ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else if defined(default_tie_tables) then "--tie-tables " + default_tie_tables else ""} --header-out ~{out_name}.header.sam \
+            ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else ""} --header-out ~{out_name}.header.sam \
             -o ~{out_name}.fastq.gz 2> ~{out_name}.log
         fi
         tail -n 3 ~{out_name}.log
