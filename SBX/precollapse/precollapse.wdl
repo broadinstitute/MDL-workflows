@@ -12,14 +12,24 @@ version 1.0
 # a time, so its memory follows the largest batch, not the shard, and the shard size only sets the task length.
 # The batch size follows the machine's RAM and the library's BAM bytes per read (PacBio reads take ~2x the bytes of SBX reads) unless
 # batch_reads is given.
+# Alternative input, cb_sorted_bam: one BAM sorted by cell barcode (samtools sort -t CB; e.g. a Kinnex pool's <pool>.CB_sorted.bam from
+# isoseq, barcode and UMI already in tags). plan_cb_ranges.py probes it at evenly spaced byte positions and cuts it where the CB changes
+# (BGZF virtual offsets); each shard reads its ranges in place, as with step-1 BAMs. Reads, bases and batch sizes are then estimates
+# from the sampled blocks, and collapse checks that every range ends exactly at its end offset. Needs precollapse >= 0.3.8.
 # Consecutive shards are then grouped up to target_records_per_group records: one group = one alignment task and, sorted, one
 # CUDLL input (shards hold disjoint bucket intervals, so every CB is in exactly one group; no barcode re-sharding needed).
 
 workflow PreAlignmentCollapse {
     input {
-        # step-1 outputs: group_reads (bam) and bucket_indexes, same nesting and order
-        Array[Array[File]] step1_bams
-        Array[Array[File]] step1_bucket_indexes
+        # step-1 outputs: group_reads (bam) and bucket_indexes, same nesting and order (or cb_sorted_bam instead)
+        Array[Array[File]] step1_bams = []
+        Array[Array[File]] step1_bucket_indexes = []
+        # instead of step 1: one BAM sorted by the barcode tag, read in place (local or gs://); precollapse >= 0.3.8
+        File? cb_sorted_bam
+        String? cb_sorted_orient             # rc | seq: its reads vs the sequencing frame; default: the @CO orient= header line, else cDNA orientation (isoseq: rc for 3p, seq for 5p)
+        String barcode_tag = "CB"            # collapse --barcode
+        String umi_tag = "UB"                # collapse --umi (isoseq tag writes the UMI as XM)
+        Float? gib_per_gbase                 # RAM model slope (peak GiB ~ 1.94 + slope x Gbases of the largest batch, 8 threads): default 1.27 for step-1 BAMs, 2.8 for cb_sorted_bam (Kinnex isoseq BAMs carry large per-read tags; BrCa_NeoMET_15, 8 threads: 7.7 GiB at 2.48 Gbases, 14.9 GiB at 4.86)
         String sample_name
         String priming                       # 5p | 3p (library); reads are processed as sequenced, records are written in cDNA orientation
 
@@ -29,6 +39,7 @@ workflow PreAlignmentCollapse {
         Boolean calibrate = true             # tie tables from the families of the first calibration_reads reads (else the tables compiled into collapse)
         Int calibration_reads = 60000000     # collapse needs >= 100 M evaluated bases in families of >= 6 reads, else it writes the compiled tables
         File? tie_tables_file                # given: used by every shard, no calibration run
+        String? fallback_tie_tables          # path in the image: written by the calibration instead of the compiled (SBX) tables when its families hold < 100 M evaluated bases, and used by the shards when calibrate = false and no tie_tables_file. PacBio: "/opt/precollapse/tie_tables/pacbio_" + priming + ".tsv" (pacbio_5p.tsv / pacbio_3p.tsv; collapse refuses the other library type's file). precollapse >= 0.3.8
         Int ref_end_tol = 2
         Int target_records_per_group = 6000000 # records per alignment / CUDLL group (a shard above it is its own group)
         String extra_collapse_args = ""
@@ -41,13 +52,22 @@ workflow PreAlignmentCollapse {
         String docker                       # precollapse >= 0.3.7: bounded GCS range reads, bases-aware plan, per-shard machine (>= 0.3.2 runs, base machine only)
     }
 
-    Array[File] bams = flatten(step1_bams)
+    Array[File] bams = if defined(cb_sorted_bam) then [select_first([cb_sorted_bam])] else flatten(step1_bams)
     Array[File] bucket_indexes = flatten(step1_bucket_indexes)
+    Float slope = select_first([gib_per_gbase, if defined(cb_sorted_bam) then 2.8 else 1.27])
+    String tag_args = "--barcode " + barcode_tag + " --umi " + umi_tag
 
     call Plan_Shards {
         input:
             bams = bams,
             bucket_indexes = bucket_indexes,
+            cb_sorted_bam = cb_sorted_bam,
+            cb_sorted_orient = cb_sorted_orient,
+            priming = priming,
+            barcode_tag = barcode_tag,
+            gib_per_gbase = slope,
+            umi_tag = umi_tag,
+            n_step1 = length(flatten(step1_bams)) + length(bucket_indexes),
             target_reads = target_reads_per_shard,
             calibration_reads = calibration_reads,
             batch_reads = batch_reads,
@@ -65,8 +85,9 @@ workflow PreAlignmentCollapse {
                 priming = priming,
                 out_name = sample_name + ".calibration",
                 write_tie_tables = true,
+                fallback_tie_tables = fallback_tie_tables,
                 ref_end_tol = ref_end_tol,
-                extra_args = extra_collapse_args,
+                extra_args = tag_args + " " + extra_collapse_args,
                 machine_type = Plan_Shards.calibration_machine,
                 preemptible = preemptible,
                 docker = docker
@@ -83,8 +104,9 @@ workflow PreAlignmentCollapse {
                 priming = priming,
                 out_name = sample_name + ".shard" + (i + 1),
                 tie_tables_in = tables_used,
+                default_tie_tables = fallback_tie_tables,
                 ref_end_tol = ref_end_tol,
-                extra_args = extra_collapse_args,
+                extra_args = tag_args + " " + extra_collapse_args,
                 machine_type = Plan_Shards.shard_machines[i],
                 preemptible = preemptible,
                 docker = docker
@@ -128,6 +150,13 @@ task Plan_Shards {
     input {
         Array[File] bams           # not localized: only their paths go into the manifests
         Array[File] bucket_indexes # small: not localized, fetched in parallel by the command
+        File? cb_sorted_bam        # instead of bams + bucket_indexes: probed by byte ranges, not localized
+        String? cb_sorted_orient
+        String priming
+        String barcode_tag
+        String umi_tag
+        Float gib_per_gbase
+        Int n_step1                # step-1 BAMs + bucket indexes given (must be 0 with cb_sorted_bam)
         Int target_reads
         Int calibration_reads
         Int? batch_reads
@@ -140,6 +169,7 @@ task Plan_Shards {
     parameter_meta {
         bams: { localization_optional: true }
         bucket_indexes: { localization_optional: true }
+        cb_sorted_bam: { localization_optional: true }
     }
 
     command <<<
@@ -170,6 +200,23 @@ task Plan_Shards {
         with cf.ThreadPoolExecutor(32) as ex: print("\n".join(ex.map(get, enumerate(paths))))
         PY
         }
+        cb="~{if defined(cb_sorted_bam) then select_first([cb_sorted_bam]) else ""}"
+        if [ -n "$cb" ]; then
+          [ ~{n_step1} -eq 0 ] || { echo "cb_sorted_bam replaces step1_bams / step1_bucket_indexes: give one or the other" >&2; exit 1; }
+          mt=~{machine_type}; v=${mt##*-}
+          [[ "$v" =~ ^[0-9]+$ ]] || { echo "cannot derive RAM from machine type $mt: set batch_bases" >&2; exit 1; }
+          case "$mt" in *-highcpu-*) gb=$((v * 2)) ;; *-standard-*) gb=$((v * 4)) ;; *-highmem-*) gb=$((v * 8)) ;; *) gb=0 ;; esac
+          [ "$gb" -gt 0 ] || { echo "cannot derive RAM from machine type $mt: set batch_bases" >&2; exit 1; }
+          # batch bases whose predicted peak (1.94 + slope GiB per Gbase, envelope x 1.08 + 0.5) fits machine_type, unless batch_bases is given
+          bb=~{if defined(batch_bases) then select_first([batch_bases]) else 0}
+          [ "$bb" -gt 0 ] || bb=$(python3 -c "print(int(max(((($gb * 0.976) - 0.5) / 1.08 - 1.94) / ~{gib_per_gbase}, 0.5) * 1e9))")
+          # without cb_sorted_orient and an @CO orient= header line: cDNA-oriented reads (isoseq), reverse complemented for 3p, as sequenced for 5p
+          odef=$([ "~{priming}" = 3p ] && echo rc || echo seq)
+          echo "machine $mt, batch_bases $bb (slope ~{gib_per_gbase} GiB per Gbase)" | tee batch_reads.txt
+          plan_cb_ranges.py --bam "$cb" ~{"--orient " + cb_sorted_orient} --orient-default $odef --barcode-tag ~{barcode_tag} --umi-tag ~{umi_tag} \
+            --target-reads ~{target_reads} --batch-bases $bb ~{"--batch-reads " + batch_reads} --calib-reads ~{calibration_reads} --threads 32
+          bpr=1 # unused: the plan has bases
+        else
         fetch_list ~{write_lines(bucket_indexes)} bkt > bkt.list
         paste ~{write_lines(bams)} bkt.list > files.tsv
         bpr=$(xargs cat < bkt.list | awk -F '\t' '!/^#/ && $1 != "bucket" {b += $3; r += $4} END {printf "%.0f", r ? b / r : 0}')
@@ -187,14 +234,15 @@ task Plan_Shards {
         plan_buckets.py --files files.tsv --target-reads ~{target_reads} --batch-reads $batch ~{"--batch-bases " + batch_bases} --prefix shard_
         # calibration range: the first interval of a cut at calibration_reads
         plan_buckets.py --files files.tsv --target-reads ~{calibration_reads} --batch-reads $batch ~{"--batch-bases " + batch_bases} --prefix calib_
+        fi
         # collapse machine per shard: predicted peak RAM of its largest batch (loaded one at a time), measured at 8 threads on 2,258 SBX
         # shards + PacBio outcomes (SBX_preprocess_dec2026 analysis/collapse_memory_model): with bases (version-2 step-1 indexes)
-        # 1.94 + 1.27 GiB per Gbase; else max(1.73 + 0.52 GiB per M reads, 1.46 + 3.10 GiB per GB of BAM at the library's mean bytes
+        # 1.94 + gib_per_gbase (1.27 for step-1 BAMs) GiB per Gbase; else max(1.73 + 0.52 GiB per M reads, 1.46 + 3.10 GiB per GB of BAM at the library's mean bytes
         # per read). Envelope x 1.08 + 0.5 GiB; smallest machine whose RAM covers it. Plans without largest-batch columns (precollapse
         # < 0.3.7) keep machine_type everywhere.
-        python3 - "~{machine_type}" "$bpr" ~{sep=" " larger_machine_types} <<'PY'
+        python3 - "~{machine_type}" "$bpr" ~{gib_per_gbase} ~{sep=" " larger_machine_types} <<'PY'
         import csv, sys
-        base, bpr, larger = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+        base, bpr, slope, larger = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]
         def gib(mt): # usable GiB of the machine's nominal GB (c3d-highcpu-8: 16 GB -> 15.62 GiB visible)
             fam, _, v = mt.rpartition("-")
             per = next((g for k, g in (("highcpu", 2), ("standard", 4), ("highmem", 8)) if fam.endswith(k)), 0)
@@ -211,7 +259,7 @@ task Plan_Shards {
                     m, pred, env = base, "NA", "NA"
                     if have:
                         mr, b = int(r["max_batch_reads"]) / 1e6, r["max_batch_bases"]
-                        pred = 1.94 + 1.27 * int(b) / 1e9 if b not in ("", "NA") else max(1.73 + 0.5195 * mr, 1.456 + 3.095 * mr * bpr / 1e3)
+                        pred = 1.94 + slope * int(b) / 1e9 if b not in ("", "NA") else max(1.73 + 0.5195 * mr, 1.456 + 3.095 * mr * bpr / 1e3)
                         env = pred * 1.08 + 0.5
                         m = next((c for c in cands if gib(c) >= env), cands[-1])
                         if gib(m) < env: print(f"warning: {prefix}{r['shard']}: {env:.1f} GiB needed, more than {m} ({gib(m):.1f} GiB)", file=sys.stderr)
@@ -322,7 +370,9 @@ task Collapse_Shard {
         String priming
         String out_name
         File? tie_tables_in
+        String? default_tie_tables  # path in the image, used when tie_tables_in is not given (fallback_tie_tables with calibrate = false)
         Boolean write_tie_tables = false
+        String? fallback_tie_tables # with write_tie_tables: path in the image (collapse --fallback-tie-tables)
         Int ref_end_tol
         String extra_args
         String machine_type
@@ -349,11 +399,11 @@ task Collapse_Shard {
         fi
         if [[ "~{write_tie_tables}" == true ]]; then
           collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
-            --write-tie-tables ~{out_name}.tie_tables.txt --profile-out ~{out_name}.profile.tsv -o /dev/null 2> ~{out_name}.log
+            --write-tie-tables ~{out_name}.tie_tables.txt ~{"--fallback-tie-tables " + fallback_tie_tables} --profile-out ~{out_name}.profile.tsv -o /dev/null 2> ~{out_name}.log
           : > ~{out_name}.fastq.gz
         else
           collapse -p ~{priming} -t $(nproc) --ref-end-tol ~{ref_end_tol} ~{extra_args} --ranges ~{manifest} \
-            ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else ""} --header-out ~{out_name}.header.sam \
+            ~{if defined(tie_tables_in) then "--tie-tables " + tie_tables_in else if defined(default_tie_tables) then "--tie-tables " + default_tie_tables else ""} --header-out ~{out_name}.header.sam \
             -o ~{out_name}.fastq.gz 2> ~{out_name}.log
         fi
         tail -n 3 ~{out_name}.log
