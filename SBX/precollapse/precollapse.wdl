@@ -29,7 +29,9 @@ workflow PreAlignmentCollapse {
         String? cb_sorted_orient             # rc | seq: its reads vs the sequencing frame; default: the @CO orient= header line, else cDNA orientation (isoseq: rc for 3p, seq for 5p)
         String barcode_tag = "CB"            # collapse --barcode
         String umi_tag = "UB"                # collapse --umi (isoseq tag writes the UMI as XM)
-        Float? gib_per_gbase                 # RAM model slope (peak GiB ~ 1.94 + slope x Gbases of the largest batch, 8 threads): default 1.27 for step-1 BAMs, 2.8 for cb_sorted_bam (Kinnex isoseq BAMs carry large per-read tags; BrCa_NeoMET_15, 8 threads: 7.7 GiB at 2.48 Gbases, 14.9 GiB at 4.86)
+        String? exclude_flags                # collapse -F: skip reads with any of these flag bits, e.g. "0x200" (QC-fail); precollapse >= 0.3.9
+        String? keep_tags                    # collapse --keep-tags: the only input tags carried to the records, e.g. "XC,CR,RG,rq" (barcode / UMI and collapse's own tags always); unset = all but aligner tags. Kinnex: drops MM/ML etc., about half the collapse memory; precollapse >= 0.3.9
+        Float? gib_per_gbase                 # RAM model slope (peak GiB ~ 1.94 + slope x Gbases of the largest batch, 8 threads): default 1.27 for step-1 BAMs, 2.8 for cb_sorted_bam (Kinnex isoseq BAMs carry large per-read tags; BrCa_NeoMET_15, 8 threads: 7.7 GiB at 2.48 Gbases, 14.9 GiB at 4.86), 1.27 for cb_sorted_bam with keep_tags (3.3 GiB at 2.50, 6.1 GiB at 4.86)
         String sample_name
         String priming                       # 5p | 3p (library); reads are processed as sequenced, records are written in cDNA orientation
 
@@ -54,8 +56,9 @@ workflow PreAlignmentCollapse {
 
     Array[File] bams = if defined(cb_sorted_bam) then [select_first([cb_sorted_bam])] else flatten(step1_bams)
     Array[File] bucket_indexes = flatten(step1_bucket_indexes)
-    Float slope = select_first([gib_per_gbase, if defined(cb_sorted_bam) then 2.8 else 1.27])
+    Float slope = select_first([gib_per_gbase, if defined(cb_sorted_bam) then (if defined(keep_tags) then 1.27 else 2.8) else 1.27])
     String tag_args = "--barcode " + barcode_tag + " --umi " + umi_tag + (if platform == "sbx" then "" else " --platform " + platform)
+                      + (if defined(exclude_flags) then " -F " + select_first([exclude_flags]) else "") + (if defined(keep_tags) then " --keep-tags " + select_first([keep_tags]) else "")
 
     call Plan_Shards {
         input:
